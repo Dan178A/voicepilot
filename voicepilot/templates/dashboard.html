@@ -4,45 +4,244 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>VoicePilot</title>
+  <style>
+    :root {
+      --bg: #070b18;
+      --panel: rgba(15, 23, 42, 0.72);
+      --panel-strong: #111a2e;
+      --border: rgba(148, 163, 184, 0.14);
+      --border-strong: rgba(148, 163, 184, 0.24);
+      --text: #e2e8f0;
+      --muted: #8b9ab3;
+      --faint: #64748b;
+      --accent: #8b7cf6;
+      --accent-2: #34d399;
+      --good-bg: rgba(52, 211, 153, 0.12);
+      --good-fg: #6ee7b7;
+      --info-bg: rgba(96, 165, 250, 0.12);
+      --info-fg: #93c5fd;
+      --warn-bg: rgba(167, 139, 250, 0.14);
+      --warn-fg: #c4b5fd;
+      --bad-bg: rgba(248, 113, 113, 0.12);
+      --bad-fg: #fca5a5;
+      --muted-bg: rgba(148, 163, 184, 0.1);
+      --muted-fg: #cbd5e1;
+    }
+    * { box-sizing: border-box; }
+    html, body { min-height: 100%; }
+    body {
+      margin: 0;
+      padding: 40px 20px 56px;
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background:
+        radial-gradient(900px 420px at 12% -10%, rgba(139, 124, 246, 0.22), transparent 60%),
+        radial-gradient(760px 380px at 92% 0%, rgba(52, 211, 153, 0.12), transparent 60%),
+        linear-gradient(rgba(148, 163, 184, 0.045) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(148, 163, 184, 0.045) 1px, transparent 1px),
+        var(--bg);
+      background-size: auto, auto, 44px 44px, 44px 44px, auto;
+      -webkit-font-smoothing: antialiased;
+    }
+    main { max-width: 1180px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 28px;
+    }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .mark {
+      width: 46px; height: 46px; border-radius: 13px;
+      display: grid; place-items: center;
+      font-weight: 800; font-size: 21px; color: #fff;
+      background: linear-gradient(135deg, #6366f1, #8b5cf6 55%, #22d3ee);
+      box-shadow: 0 10px 26px rgba(99, 102, 241, 0.35);
+    }
+    h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; color: #f8fafc; }
+    .sub { margin: 3px 0 0; font-size: 13px; color: var(--muted); }
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 7px 13px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase;
+      color: var(--good-fg);
+      background: var(--good-bg);
+      border: 1px solid rgba(52, 211, 153, 0.25);
+    }
+    .dot {
+      width: 7px; height: 7px; border-radius: 50%; background: #34d399;
+      box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.18);
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 22px;
+    }
+    .stat {
+      padding: 18px 20px;
+      border-radius: 16px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+    }
+    .stat .label {
+      font-size: 11px; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase;
+      color: var(--muted); margin-bottom: 8px;
+    }
+    .stat .value { font-size: 30px; font-weight: 700; letter-spacing: -0.03em; color: #f8fafc; }
+    .stat .value.good { color: var(--good-fg); }
+    .stat .value.info { color: var(--info-fg); }
+    .stat .value.warn { color: var(--warn-fg); }
+    .panel {
+      border-radius: 18px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      backdrop-filter: blur(8px);
+      overflow: hidden;
+      box-shadow: 0 24px 60px rgba(2, 6, 23, 0.45);
+    }
+    .panel-head {
+      display: flex; align-items: baseline; justify-content: space-between;
+      gap: 12px; padding: 18px 22px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .panel-head h2 { margin: 0; font-size: 15px; font-weight: 600; color: #f1f5f9; }
+    .panel-head span { font-size: 12px; color: var(--faint); }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    thead th {
+      text-align: left; padding: 12px 18px;
+      font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--muted); background: rgba(15, 23, 42, 0.55);
+      white-space: nowrap;
+    }
+    tbody td {
+      padding: 15px 18px; border-top: 1px solid var(--border);
+      vertical-align: middle; color: #dbe3ef;
+    }
+    tbody tr:hover td { background: rgba(139, 124, 246, 0.05); }
+    .when { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12.5px; }
+    .phone { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; color: #cbd5e1; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 4px 10px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 600; letter-spacing: 0.01em; white-space: nowrap;
+      border: 1px solid transparent;
+    }
+    .chip.dir-inbound { background: rgba(139, 124, 246, 0.12); color: #c4b5fd; border-color: rgba(139, 124, 246, 0.22); }
+    .chip.dir-outbound { background: rgba(45, 212, 191, 0.12); color: #5eead4; border-color: rgba(45, 212, 191, 0.22); }
+    .chip.status-completed { background: var(--muted-bg); color: var(--muted-fg); }
+    .chip.status-in_progress, .chip.status-queued { background: var(--info-bg); color: var(--info-fg); }
+    .chip.status-failed { background: var(--bad-bg); color: var(--bad-fg); }
+    .chip.status-transferred { background: var(--warn-bg); color: var(--warn-fg); }
+    .chip.tone-good { background: var(--good-bg); color: var(--good-fg); border-color: rgba(52, 211, 153, 0.25); }
+    .chip.tone-info { background: var(--info-bg); color: var(--info-fg); border-color: rgba(96, 165, 250, 0.25); }
+    .chip.tone-warn { background: var(--warn-bg); color: var(--warn-fg); border-color: rgba(167, 139, 250, 0.28); }
+    .chip.tone-bad { background: var(--bad-bg); color: var(--bad-fg); border-color: rgba(248, 113, 113, 0.25); }
+    .chip.tone-muted { background: var(--muted-bg); color: var(--muted-fg); border-color: var(--border); }
+    .summary { color: #cbd5e1; line-height: 1.5; max-width: 460px; }
+    .empty { padding: 56px 18px; text-align: center; color: var(--faint); }
+    footer {
+      margin-top: 20px; display: flex; flex-wrap: wrap; justify-content: space-between;
+      gap: 8px; font-size: 12px; color: var(--faint);
+    }
+    @media (max-width: 760px) {
+      body { padding: 24px 14px 40px; }
+      .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .stat .value { font-size: 24px; }
+    }
+  </style>
 </head>
-<body style="margin: 0; padding: 32px 16px; background: #0f172a; color: #e2e8f0; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;">
-  <main style="max-width: 1100px; margin: 0 auto;">
-    <h1 style="margin: 0 0 6px; font-size: 28px; color: #f8fafc;">VoicePilot — calls</h1>
-    <p style="margin: 0 0 24px; color: #94a3b8; font-size: 14px;">
-      Most recent calls first. Phone numbers are masked and audio is never stored.
-    </p>
-    <div style="overflow-x: auto; border: 1px solid #1e293b; border-radius: 12px; background: #111827;">
-      <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
-        <thead>
-          <tr style="text-align: left; color: #94a3b8; background: #1e293b;">
-            <th style="padding: 10px 14px;">Started (UTC)</th>
-            <th style="padding: 10px 14px;">Direction</th>
-            <th style="padding: 10px 14px;">From</th>
-            <th style="padding: 10px 14px;">Status</th>
-            <th style="padding: 10px 14px;">Outcome</th>
-            <th style="padding: 10px 14px;">Summary</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for call in calls %}
-          <tr style="border-top: 1px solid #1e293b;">
-            <td style="padding: 10px 14px; white-space: nowrap;">{{ call.started_at }}</td>
-            <td style="padding: 10px 14px;">{{ call.direction }}</td>
-            <td style="padding: 10px 14px;">{{ call.from_masked }}</td>
-            <td style="padding: 10px 14px;">{{ call.status }}</td>
-            <td style="padding: 10px 14px;">{{ call.outcome_label }}</td>
-            <td style="padding: 10px 14px; color: #cbd5e1;">{{ call.summary }}</td>
-          </tr>
-          {% else %}
-          <tr>
-            <td colspan="6" style="padding: 24px 14px; text-align: center; color: #64748b;">
-              No calls yet.
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
+<body>
+  {% set tone = {
+    'qualified': 'good',
+    'callback_requested': 'info',
+    'transferred': 'warn',
+    'information_only': 'info',
+    'not_qualified': 'bad',
+    'voicemail': 'muted',
+    'unknown': 'muted'
+  } %}
+  {% set qualified_count = calls | selectattr('outcome_label', 'equalto', 'qualified') | list | length %}
+  {% set callback_count = calls | selectattr('outcome_label', 'equalto', 'callback_requested') | list | length %}
+  {% set transfer_count = calls | selectattr('outcome_label', 'equalto', 'transferred') | list | length %}
+  <main>
+    <header>
+      <div class="brand">
+        <div class="mark" aria-hidden="true">V</div>
+        <div>
+          <h1>VoicePilot — calls</h1>
+          <p class="sub">BrightPath Home Care · AI intake console</p>
+        </div>
+      </div>
+      <span class="status-pill"><span class="dot" aria-hidden="true"></span> Live overview</span>
+    </header>
+
+    <section class="stats" aria-label="Call summary">
+      <div class="stat">
+        <div class="label">Recent calls</div>
+        <div class="value">{{ calls | length }}</div>
+      </div>
+      <div class="stat">
+        <div class="label">Qualified leads</div>
+        <div class="value good">{{ qualified_count }}</div>
+      </div>
+      <div class="stat">
+        <div class="label">Callbacks requested</div>
+        <div class="value info">{{ callback_count }}</div>
+      </div>
+      <div class="stat">
+        <div class="label">Transferred to human</div>
+        <div class="value warn">{{ transfer_count }}</div>
+      </div>
+    </section>
+
+    <section class="panel" aria-label="Recent calls">
+      <div class="panel-head">
+        <h2>Most recent calls first</h2>
+        <span>Phone numbers are masked and audio is never stored.</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Started (UTC)</th>
+              <th>Direction</th>
+              <th>From</th>
+              <th>Status</th>
+              <th>Outcome</th>
+              <th>Summary</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for call in calls %}
+            <tr>
+              <td class="when">{{ call.started_at }}</td>
+              <td><span class="chip dir-{{ call.direction }}">{{ call.direction }}</span></td>
+              <td class="phone">{{ call.from_masked }}</td>
+              <td><span class="chip status-{{ call.status }}">{{ call.status }}</span></td>
+              <td><span class="chip tone-{{ tone.get(call.outcome_label, 'muted') }}">{{ call.outcome_label }}</span></td>
+              <td class="summary">{{ call.summary }}</td>
+            </tr>
+            {% else %}
+            <tr>
+              <td colspan="6">
+                <div class="empty">No calls yet.</div>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer>
+      <span>VoicePilot · Twilio ConversationRelay · FastAPI</span>
+      <span>Masked numbers in API, dashboard and CLI.</span>
+    </footer>
   </main>
 </body>
 </html>

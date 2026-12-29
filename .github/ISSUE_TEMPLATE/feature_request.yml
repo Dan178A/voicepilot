@@ -1,0 +1,44 @@
+name: ✨ Feature request
+description: Suggest an idea, a new tool, or an improvement.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the use case or the gap you found.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: How you'd like it to work. Keep in mind the project stays offline-testable with no credentials.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Agent / tools
+        - Telephony / ConversationRelay
+        - Follow-ups / TCPA compliance
+        - Post-call / webhooks
+        - Admin API / dashboard
+        - Simulator / testing
+        - Deployment / docs
+        - Other
+    validations:
+      required: true
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: I'd be willing to open a PR for this.

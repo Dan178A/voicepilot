@@ -1,0 +1,56 @@
+name: 🐛 Bug report
+description: Something isn't working as expected.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please don't include real phone numbers, API keys or other secrets.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Commands, simulator scenario, endpoint or test that triggers it.
+      placeholder: |
+        1. `uv run python -m voicepilot.simulate --scenario qualify`
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output
+      description: Error messages, tracebacks or test output (with secrets and phone numbers removed).
+      render: shell
+  - type: input
+    id: version
+    attributes:
+      label: Commit / version
+      placeholder: e.g. main @ 85d04cc
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment
+      options:
+        - Local (SQLite, FakeLLM)
+        - Local (PostgreSQL)
+        - Docker / docker-compose
+        - Render / Fly.io
+        - Other (please specify in the description)
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this hasn't been reported yet.
+          required: true
