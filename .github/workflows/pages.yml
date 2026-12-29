@@ -2,7 +2,7 @@ name: Deploy landing page
 
 on:
   push:
-    branches: [main, feat/mvp]
+    branches: [main]
     paths:
       - "site/**"
       - ".github/workflows/pages.yml"
@@ -26,8 +26,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
-        with:
-          enablement: true
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
