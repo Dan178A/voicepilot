@@ -148,7 +148,7 @@ with flat names (no prefix).
 |---|---|---|
 | `APP_NAME` | `voicepilot` | Service name reported by `/health` |
 | `ENV` | `dev` | Environment label (`dev`, `staging`, `prod`) |
-| `DATABASE_URL` | `sqlite+aiosqlite:///./voicepilot.db` | Async SQLAlchemy URL; use `postgresql+asyncpg://...` in production |
+| `DATABASE_URL` | `sqlite+aiosqlite:///./voicepilot.db` | Async SQLAlchemy URL; use `postgresql+asyncpg://...` in production (`postgres://` and `postgresql://` are normalized to `postgresql+asyncpg://`) |
 | `PUBLIC_BASE_URL` | `http://localhost:8000` | Public HTTPS base URL; used to sign/validate Twilio webhooks and build `wss://` relay URLs |
 | `TWILIO_ACCOUNT_SID` | empty | Twilio account SID (enables real outbound calls) |
 | `TWILIO_AUTH_TOKEN` | empty | Twilio auth token; also used to validate `X-Twilio-Signature` |
@@ -285,24 +285,30 @@ In Twilio, point the phone number's Voice webhook (HTTP POST) to
 [`render.yaml`](render.yaml) defines a free Docker web service (`voicepilot`, health check
 `/health`) plus a free PostgreSQL database (`voicepilot-db`). Push the repository to GitHub,
 then in Render choose **New -> Blueprint**, select the repo and fill in the `sync: false`
-secrets (`PUBLIC_BASE_URL`, Twilio credentials, `ADMIN_API_KEY`, `WEBHOOK_SIGNING_SECRET`,
-webhook URLs, `LLM_API_KEY` when going live). `LLM_USE_FAKE` defaults to `"true"` so the
-first deploy works without any credentials.
+secrets (`PUBLIC_BASE_URL`, Twilio credentials, `HUMAN_TRANSFER_NUMBER`, `ADMIN_API_KEY`,
+`WEBHOOK_SIGNING_SECRET`, `CLIENT_WEBHOOK_URL`, `ALERTS_WEBHOOK_URL`, `LLM_API_KEY`). The
+blueprint works as-is: `DATABASE_URL` is wired to the database's `connectionString`, and the
+app normalizes Render's `postgres://` / `postgresql://` URL to the `postgresql+asyncpg://`
+async driver scheme automatically (`Settings._normalize_database_url`).
 
-Note on the database URL: Render's `connectionString` uses the `postgresql://` scheme, while
-the async driver requires `postgresql+asyncpg://`. After the blueprint is created, set
-`DATABASE_URL` in the service's Environment tab to the internal database URL with the
-`postgresql+asyncpg://` prefix (for example
-`postgresql+asyncpg://voicepilot:<password>@<internal-host>/voicepilot`). Free services sleep
-when idle, so the first request after a pause is slow; run the simulator locally to see the
-call flow without any cloud dependency.
+`LLM_USE_FAKE` is pinned to `"true"` in `render.yaml` so the first deploy works without any
+credentials (the service answers with the `FakeLLM`). **For production**, change that value
+to `"false"` in `render.yaml` and redeploy the blueprint, and make sure the production values
+are set on the `voicepilot` service: `LLM_API_KEY`, `TWILIO_ACCOUNT_SID`,
+`TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `HUMAN_TRANSFER_NUMBER`, `PUBLIC_BASE_URL`
+(`https://<service>.onrender.com`), `CLIENT_WEBHOOK_URL`, `ALERTS_WEBHOOK_URL`,
+`ADMIN_API_KEY` and `WEBHOOK_SIGNING_SECRET`. The `sync: false` entries are filled in the
+Render dashboard (or when the blueprint is first created); the `value:` entries such as
+`LLM_USE_FAKE` are Blueprint-managed, so they are changed by editing `render.yaml` and
+redeploying. Free services sleep when idle, so the first request after a pause is slow; run
+the simulator locally to see the call flow without any cloud dependency.
 
 ### Fly.io
 
 ```bash
 fly launch --dockerfile Dockerfile --no-deploy
 fly postgres create --name voicepilot-db
-fly postgres attach voicepilot-db --app voicepilot   # sets DATABASE_URL; prefix it with postgresql+asyncpg://
+fly postgres attach voicepilot-db --app voicepilot   # sets DATABASE_URL; postgres:// is normalized to postgresql+asyncpg://
 fly secrets set --app voicepilot \
   PUBLIC_BASE_URL=https://voicepilot.fly.dev \
   LLM_USE_FAKE=false LLM_API_KEY=... \
@@ -409,8 +415,10 @@ HIPAA-aware privacy posture (masked phones, no audio stored, BAA next).
   Twilio `/status`) run the LLM and webhook exactly once. If the process crashes after that
   claim and before the outcome is saved, the call stays pending: later finalize attempts
   return without work, and the API/dashboard show `outcome: null` / `—`. There is no
-  automatic stale-claim expiry in the MVP; recovery is to set `calls.outcome_json = NULL`
-  for that call and let the next Twilio status callback re-finalize it.
+  automatic stale-claim expiry in the MVP; recovery is to clear `calls.outcome_json` to
+  `NULL` for that call (one-off SQL or script) and then trigger finalization again: resend
+  the Twilio `POST /webhooks/twilio/status` webhook as a validly signed request, or run a
+  one-off script that calls `finalize_call` for the call.
 - **No follow-up scheduler or attempt cap.** Follow-ups are stored with a TCPA-adjusted
   `due_at` and `FollowupService.place()` re-checks the window and opt-out list at dial time,
   but nothing in the MVP runs a background loop that calls `place()` when a follow-up comes

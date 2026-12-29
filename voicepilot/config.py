@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -28,6 +29,22 @@ class Settings(BaseSettings):
     relay_voice: str = "en-US-Journey-O"
     relay_language: str = "en-US"
     default_timezone: str = "America/New_York"
+
+    @field_validator("database_url")
+    @classmethod
+    def _normalize_database_url(cls, value: str) -> str:
+        """Rewrite ``postgres://``/``postgresql://`` URLs to the asyncpg driver.
+
+        Managed Postgres providers (Render, Heroku, Fly) hand out plain
+        ``postgres://`` or ``postgresql://`` connection strings, which SQLAlchemy
+        would route to a non-async driver that is not installed. Only the scheme
+        is rewritten; any other URL (``sqlite+aiosqlite://``,
+        ``postgresql+asyncpg://``, ...) is returned untouched.
+        """
+        for prefix in ("postgres://", "postgresql://"):
+            if value.startswith(prefix):
+                return "postgresql+asyncpg://" + value[len(prefix) :]
+        return value
 
     @property
     def ws_base_url(self) -> str:
