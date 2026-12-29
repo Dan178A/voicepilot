@@ -235,20 +235,24 @@ async def test_create_delivery_duplicate_key_reuses_existing_delivery_on_postgre
             call = await repo.create_call(
                 "inbound", "+15551230001", "+15550100000", twilio_call_sid="CA-PG-6"
             )
-            key = f"call.completed:{call.id}"
+            # rollback() expires ORM instances; read the ids before it so nothing
+            # touches an expired attribute (lazy load would fail under asyncpg).
+            call_id = call.id
+            key = f"call.completed:{call_id}"
             first = await repo.create_delivery(
-                call.id, "call.completed", "https://crm.test/hook", {"a": 1}, key
+                call_id, "call.completed", "https://crm.test/hook", {"a": 1}, key
             )
+            first_id = first.id
             with pytest.raises(IntegrityError):
                 await repo.create_delivery(
-                    call.id, "call.completed", "https://crm.test/hook", {"a": 1}, key
+                    call_id, "call.completed", "https://crm.test/hook", {"a": 1}, key
                 )
             await repo.rollback()
 
             existing = await repo.get_delivery_by_key(key)
             assert existing is not None
-            assert existing.id == first.id
+            assert existing.id == first_id
             assert existing.attempts == 0
             assert existing.payload_json == {"a": 1}
-            deliveries = await repo.list_deliveries(call.id)
-            assert [delivery.id for delivery in deliveries] == [first.id]
+            deliveries = await repo.list_deliveries(call_id)
+            assert [delivery.id for delivery in deliveries] == [first_id]
