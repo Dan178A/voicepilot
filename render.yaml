@@ -1,0 +1,55 @@
+databases:
+  - name: voicepilot-db
+    plan: free
+    databaseName: voicepilot
+    user: voicepilot
+
+services:
+  - type: web
+    name: voicepilot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: APP_NAME
+        value: voicepilot
+      - key: ENV
+        value: prod
+      - key: DATABASE_URL
+        fromDatabase:
+          name: voicepilot-db
+          property: connectionString
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_FROM_NUMBER
+        sync: false
+      - key: TWILIO_VALIDATE_SIGNATURE
+        value: "true"
+      - key: HUMAN_TRANSFER_NUMBER
+        sync: false
+      - key: ADMIN_API_KEY
+        sync: false
+      - key: WEBHOOK_SIGNING_SECRET
+        sync: false
+      - key: CLIENT_WEBHOOK_URL
+        sync: false
+      - key: ALERTS_WEBHOOK_URL
+        sync: false
+      - key: LLM_USE_FAKE
+        value: "true"
+      - key: LLM_API_KEY
+        sync: false
+      - key: LLM_BASE_URL
+        value: https://api.openai.com/v1
+      - key: LLM_MODEL
+        value: gpt-4.1-mini
+      - key: RELAY_VOICE
+        value: en-US-Journey-O
+      - key: RELAY_LANGUAGE
+        value: en-US
+      - key: DEFAULT_TIMEZONE
+        value: America/New_York

@@ -262,6 +262,13 @@ class Repo:
         )
         return {row.field_key: row.answer for row in result.scalars().all()}
 
+    async def list_form_answers(self, call_id: str) -> list[FormAnswer]:
+        """All form answers for a call, across every form, in insertion order."""
+        result = await self.session.execute(
+            select(FormAnswer).where(FormAnswer.call_id == call_id).order_by(FormAnswer.id.asc())
+        )
+        return list(result.scalars().all())
+
     # --- followups --------------------------------------------------------
 
     async def create_followup(
@@ -289,6 +296,12 @@ class Repo:
 
     async def get_followup(self, followup_id: int) -> FollowUp | None:
         return await self.session.get(FollowUp, followup_id)
+
+    async def list_followups(self, call_id: str) -> list[FollowUp]:
+        result = await self.session.execute(
+            select(FollowUp).where(FollowUp.call_id == call_id).order_by(FollowUp.id.asc())
+        )
+        return list(result.scalars().all())
 
     async def update_followup(self, followup_id: int, **fields: Any) -> FollowUp | None:
         followup = await self.get_followup(followup_id)
