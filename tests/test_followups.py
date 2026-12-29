@@ -176,19 +176,24 @@ async def test_schedule_defaults_due_24h_and_default_timezone(repo, settings_fac
     assert fu2.due_at == datetime(2026, 1, 15, 13, 0, tzinfo=UTC)
 
 
-async def test_place_within_window_calls_twilio_and_marks_placed(repo, settings_factory):
+async def test_place_within_window_calls_twilio_and_marks_placed(
+    repo, settings_factory, monkeypatch
+):
     settings = settings_factory()
     fake = FakeTwilioClient()
     service = FollowupService(repo, settings, fake)
     call = await repo.create_call("inbound", PHONE, "+15550100000")
     due = datetime(2026, 1, 14, 15, 0, tzinfo=UTC)  # 10:00 EST
     fu = await repo.create_followup(call.id, PHONE, "callback", due, NY)
+    now = datetime(2026, 1, 14, 15, 0, tzinfo=UTC)  # 10:00 EST, inside the window
+    monkeypatch.setattr("voicepilot.followups.utcnow", lambda: now)
 
     placed = await service.place(fu.id)
 
     assert placed.status == "placed"
     assert placed.attempts == 1
     assert placed.placed_at is not None
+    assert placed.placed_at == now
     assert placed.placed_at.tzinfo is UTC
     assert placed.due_at == due
     assert len(fake.calls) == 1
@@ -208,16 +213,61 @@ async def test_place_within_window_calls_twilio_and_marks_placed(repo, settings_
     assert len(fake.calls) == 2
 
 
-async def test_place_outside_window_reschedules_and_opted_out_skips(repo, settings_factory):
+@pytest.mark.parametrize(
+    ("now_outside", "expected_due"),
+    [
+        # 22:00 EST on Jan 13 -> 08:00 EST on Jan 14 = 13:00 UTC
+        (datetime(2026, 1, 14, 3, 0, tzinfo=UTC), datetime(2026, 1, 14, 13, 0, tzinfo=UTC)),
+        # 06:00 EST on Jan 14 -> 08:00 EST same day = 13:00 UTC
+        (datetime(2026, 1, 14, 11, 0, tzinfo=UTC), datetime(2026, 1, 14, 13, 0, tzinfo=UTC)),
+        # 21:30 EDT on Jul 15 -> 08:00 EDT on Jul 16 = 12:00 UTC
+        (datetime(2026, 7, 16, 1, 30, tzinfo=UTC), datetime(2026, 7, 16, 12, 0, tzinfo=UTC)),
+    ],
+)
+async def test_place_outside_window_defers_to_next_window(
+    repo, settings_factory, monkeypatch, now_outside, expected_due
+):
+    settings = settings_factory()
+    fake = FakeTwilioClient()
+    service = FollowupService(repo, settings, fake)
+    call = await repo.create_call("inbound", PHONE, "+15550100000")
+    # Stored due_at is inside the window (as schedule() always stores it): the
+    # window check must use the current time, not due_at.
+    in_window_due = datetime(2026, 1, 14, 15, 0, tzinfo=UTC)
+    fu = await repo.create_followup(call.id, PHONE, "callback", in_window_due, NY)
+    monkeypatch.setattr("voicepilot.followups.utcnow", lambda: now_outside)
+
+    deferred = await service.place(fu.id)
+    assert deferred.status == "scheduled"
+    assert deferred.due_at == expected_due
+    assert deferred.attempts == 0
+    assert deferred.placed_at is None
+    assert fake.calls == []
+
+    # Once the calling window opens, the same follow-up is placed.
+    monkeypatch.setattr("voicepilot.followups.utcnow", lambda: expected_due)
+    placed = await service.place(fu.id)
+    assert placed.status == "placed"
+    assert placed.attempts == 1
+    assert placed.placed_at == expected_due
+    assert placed.due_at == expected_due
+    assert len(fake.calls) == 1
+
+
+async def test_place_outside_window_reschedules_and_opted_out_skips(
+    repo, settings_factory, monkeypatch
+):
     settings = settings_factory()
     fake = FakeTwilioClient()
     service = FollowupService(repo, settings, fake)
     call = await repo.create_call("inbound", PHONE, "+15550100000")
     in_window = datetime(2026, 1, 14, 15, 0, tzinfo=UTC)
-    fu = await repo.create_followup(call.id, PHONE, "callback", in_window, NY)
     outside = datetime(2026, 1, 14, 3, 0, tzinfo=UTC)  # 22:00 EST on Jan 13
-    await repo.update_followup(fu.id, due_at=outside)
+    monkeypatch.setattr("voicepilot.followups.utcnow", lambda: outside)
 
+    # due_at forced outside the window (brief case) -> rescheduled, no call.
+    fu = await repo.create_followup(call.id, PHONE, "callback", in_window, NY)
+    await repo.update_followup(fu.id, due_at=outside)
     rescheduled = await service.place(fu.id)
     assert rescheduled.status == "scheduled"
     assert rescheduled.due_at == datetime(2026, 1, 14, 13, 0, tzinfo=UTC)
@@ -225,6 +275,7 @@ async def test_place_outside_window_reschedules_and_opted_out_skips(repo, settin
     assert rescheduled.placed_at is None
     assert fake.calls == []
 
+    # Opt-out -> skipped even while outside the calling window.
     opted_out = "+15557654321"
     await repo.add_opt_out(opted_out, "asked to stop")
     fu2 = await repo.create_followup(call.id, opted_out, "callback", in_window, NY)
@@ -235,11 +286,13 @@ async def test_place_outside_window_reschedules_and_opted_out_skips(repo, settin
     assert skipped.due_at == in_window
     assert fake.calls == []
 
-    # Opt-out wins even when the due time is outside the calling window.
-    fu3 = await repo.create_followup(call.id, opted_out, "callback", outside, NY)
+    # Opt-out still wins inside the calling window.
+    monkeypatch.setattr("voicepilot.followups.utcnow", lambda: in_window)
+    fu3 = await repo.create_followup(call.id, opted_out, "callback", in_window, NY)
     skipped3 = await service.place(fu3.id)
     assert skipped3.status == "skipped"
-    assert skipped3.due_at == outside
+    assert skipped3.attempts == 0
+    assert skipped3.due_at == in_window
     assert fake.calls == []
 
 
@@ -250,7 +303,7 @@ async def test_place_unknown_followup_raises_lookup_error(repo, settings_factory
 
 
 async def test_place_with_sessionmaker_opens_a_session_per_operation(
-    sessionmaker, repo, settings_factory
+    sessionmaker, repo, settings_factory, monkeypatch
 ):
     fake = FakeTwilioClient()
     service = FollowupService(sessionmaker, settings_factory(), fake)
@@ -263,9 +316,13 @@ async def test_place_with_sessionmaker_opens_a_session_per_operation(
     assert fu is not None
     assert fu.due_at == datetime(2026, 1, 14, 13, 0, tzinfo=UTC)
 
+    # At 08:00 EST (13:00 UTC) the window is open and the follow-up is placed.
+    now = datetime(2026, 1, 14, 13, 0, tzinfo=UTC)
+    monkeypatch.setattr("voicepilot.followups.utcnow", lambda: now)
     placed = await service.place(fu.id)
     assert placed.status == "placed"
     assert placed.attempts == 1
+    assert placed.placed_at == now
     assert len(fake.calls) == 1
 
     async with sessionmaker() as session:

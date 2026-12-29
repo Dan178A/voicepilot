@@ -102,13 +102,13 @@ class FollowupService:
                 assert skipped is not None
                 return skipped
 
-            # The follow-up's due time is the instant being placed: if it falls
-            # outside the callee's local calling window, defer it instead of dialing.
-            due = ensure_utc(followup.due_at)
-            if not is_within_calling_window(due, followup.timezone):
+            # TCPA: the calling window applies to the actual moment of dialing,
+            # not to the stored due_at. A late/out-of-order placement is deferred.
+            now = utcnow()
+            if not is_within_calling_window(now, followup.timezone):
                 deferred = await repo.update_followup(
                     followup_id,
-                    due_at=next_calling_window(due, followup.timezone),
+                    due_at=next_calling_window(now, followup.timezone),
                     status="scheduled",
                 )
                 assert deferred is not None
@@ -125,7 +125,7 @@ class FollowupService:
                 followup_id,
                 status="placed",
                 attempts=followup.attempts + 1,
-                placed_at=utcnow(),
+                placed_at=now,
             )
             assert placed is not None
             return placed
