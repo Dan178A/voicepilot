@@ -1,444 +1,240 @@
+<div align="center">
+
 # VoicePilot
 
-VoicePilot is a production-shaped AI voice intake agent for a home-care agency, built on
-**Twilio ConversationRelay** with a FastAPI + SQLAlchemy (async) backend. It answers inbound
-calls (and places outbound follow-ups) as "Maya", qualifies leads, walks callers through an
-intake form, schedules TCPA-compliant callbacks, alerts the team and transfers to a human —
-then returns a summary, transcript and structured outcome to the client's system via signed
-webhooks.
+**An AI voice-intake agent for a home-care agency — production-shaped, offline-testable, deployable.**
 
-- Design spec: [docs/specs/2026-12-28-voicepilot-mvp-design.md](docs/specs/2026-12-28-voicepilot-mvp-design.md)
-- Requirements and requirement-to-feature traceability:
-  [docs/requirements/voice-ai-agent-expert-requisitos.md](docs/requirements/voice-ai-agent-expert-requisitos.md)
+[![CI](https://github.com/Dan178A/voicepilot/actions/workflows/ci.yml/badge.svg)](https://github.com/Dan178A/voicepilot/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white)
+![Twilio](https://img.shields.io/badge/Twilio-ConversationRelay-F22F46?logo=twilio&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?logo=postgresql&logoColor=white)
+![Lint](https://img.shields.io/badge/Ruff%20%2B%20Pyright-clean-4B8BBE)
 
-## The problem
+*A demo GIF of one call: ring → Maya qualifies the caller → structured outcome → signed webhook.*
 
-A US home-care agency (BrightPath Home Care in the demo) spends hours on the phone doing the
-same four things: qualifying new families, collecting intake details into a form, chasing
-callbacks, and routing urgent situations to a person. VoicePilot automates the first three
-end to end and hands the fourth to the team immediately:
+<img src="assets/demo.gif" alt="VoicePilot demo — an AI agent answers a call, qualifies the lead, fills the intake form, and delivers a signed webhook" width="820">
 
-- **Lead qualification** — collects name, phone, care needs, location, urgency and consent,
-  scores the lead and reports what is still missing.
-- **Guided intake form** — asks one question at a time from a JSON or PDF form definition,
-  records each answer and tracks progress.
-- **Follow-ups and callbacks** — schedules outbound calls inside the TCPA window
-  (8:00–21:00 in the recipient's local time) and honors the opt-out/DNC list.
-- **Urgent help and hand-off** — creates an alert delivered by webhook and transfers the
-  live call to a human with Twilio `<Dial>`.
-- **Post-call delivery** — produces a structured outcome (`CallOutcome`) plus summary and
-  transcription, and POSTs it to the client's system with an HMAC-SHA256 signature, retries
-  and idempotency.
-- **Visibility** — an admin API protected by `X-API-Key` and a minimal public HTML dashboard;
-  phone fields are always masked (`***1234`); free-text transcript/summary fields may contain
-  numbers dictated by callers, and no audio is stored.
+</div>
 
-The whole demo runs offline: `FakeLLM`, `FakeTwilioClient` and mocked webhooks mean no
-credentials or network access are needed to see a complete call.
+---
+
+## What it does
+
+Built on **Twilio ConversationRelay** with a FastAPI + SQLAlchemy (async) backend, VoicePilot answers inbound calls (and places outbound follow-ups) as **"Maya"** — then hands a structured result back to the client's system:
+
+| | Capability | In one line |
+|---|---|---|
+| 🎙️ | **Voice intake** | Answers every call with Maya (ASR/TTS/barge-in handled by Twilio, business logic stays in Python). |
+| 🏷️ | **Lead qualification** | Collects name, phone, care needs, location, urgency and consent; scores 0–100 and reports what's missing. |
+| 📋 | **Guided intake form** | Asks one question at a time from a JSON or PDF form; saves each answer and tracks progress (`3/7`). |
+| ⏰ | **TCPA-compliant callbacks** | Schedules outbound calls only inside **8:00–21:00 in the recipient's local time** and honors the DNC/opt-out list. |
+| 🚨 | **Urgent help & transfer** | Fires an alert webhook and transfers the live call to a human via Twilio `<Dial>`. |
+| 📦 | **Post-call delivery** | Produces a structured `CallOutcome` + summary + transcript and POSTs it **HMAC-SHA256-signed**, with retries and idempotency. |
+| 🔎 | **Visibility** | Admin API (`X-API-Key`) + public HTML dashboard; phones always masked (`***1234`); **no audio is stored**. |
+| 🧪 | **Runs with zero credentials** | `FakeLLM`, `FakeTwilioClient` and mocked webhooks: a complete call, offline, with no API keys. |
+
+## How a call flows
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as 📱 Caller
+    participant T as Twilio Voice
+    participant V as VoicePilot (FastAPI)
+    participant L as LLM (OpenAI-compatible)
+    participant H as 👤 Human (transfer)
+    participant C as Client CRM
+
+    P->>T: dials the agency number
+    T->>V: POST /webhooks/twilio/voice (validated X-Twilio-Signature)
+    V-->>T: TwiML: Connect → ConversationRelay (wss://…/ws/relay/{call_id})
+    T->>V: WSS: setup · prompt · interrupt · dtmf · end
+    V->>L: tool-calling loop (max 4 rounds)
+    Note over L,V: tools: qualify_lead · record_form_answer ·<br/>schedule_followup · alert_team · transfer_to_human · lookup_caller
+    V-->>T: {"type":"text","token":…,"last":true} → Twilio speaks it
+    opt caller needs a person / risk detected
+        V-->>H: POST /webhooks/twilio/connect/{id} → <Dial> human
+    end
+    Note over V: finalize_call — atomic claim, runs exactly once
+    V->>C: POST call.completed<br/>X-VoicePilot-Signature: HMAC-SHA256 · idempotent · 3 retries
+```
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    subgraph voice ["Voice layer"]
+        TW["Twilio Voice<br/>ASR · TTS · barge-in"] <-->|"ConversationRelay WSS"| RL["relay.py<br/>AgentSession"]
+    end
+    subgraph brain ["Agent"]
+        RL --> TO["tools.py<br/>6 tools"]
+        TO -->|"OpenAI-compatible adapter"| LLM["LLM<br/>any provider / FakeLLM"]
+    end
+    subgraph biz ["Business logic"]
+        FU["followups.py<br/>TCPA window · DNC<br/>outbound calls"]
+        PC["postcall.py<br/>CallOutcome (LLM→JSON, fallback)"]
+        WH["webhooks.py<br/>signed · retried · idempotent"]
+    end
+    subgraph surface ["Data + API"]
+        DB[("SQLAlchemy async<br/>SQLite ⇄ PostgreSQL 17")]
+        API["Admin API<br/>X-API-Key"]
+        DASH["Dashboard GET /<br/>masked phones"]
+    end
+    RL --> FU
+    RL --> PC
+    PC --> WH
+    RL --> DB
+    FU --> DB
+    WH -->|"call.completed"| C["🧾 Client CRM"]
+    WH -.->|"alert.created"| A["🚨 Team channel"]
+    API --> DB
+    DASH --> DB
 ```
- Caller -- PSTN -- Twilio Voice
-                     |
-                     |  POST /webhooks/twilio/voice            -> TwiML <Connect><ConversationRelay url=wss://.../ws/relay/{call_id}>
-                     |  WSS  /ws/relay/{call_id}               <- setup . prompt . interrupt . dtmf . end
-                     |                                          -> {"type":"text","token":...,"last":true}
-                     |  POST /webhooks/twilio/connect/{id}     -> <Dial> human | <Hangup/>
-                     |  POST /webhooks/twilio/status           -> updates status; finalizes when completed/failed
-                     v
-              FastAPI  voicepilot/
-                 |-- relay.py       AgentSession (agent.py) --- LLMClient (llm.py: OpenAI-compatible | FakeLLM)
-                 |                        |
-                 |                        +-- tools.py: qualify_lead . record_form_answer . schedule_followup
-                 |                                     alert_team . transfer_to_human . lookup_caller
-                 |-- followups.py   TCPA window 8:00-21:00 local time, opt-out/DNC list (followups.py)
-                 |                        +-- FollowupService -> TwilioClient.start_call (outbound REST call)
-                 |-- postcall.py    CallOutcome (LLM -> strict JSON, deterministic fallback)
-                 |-- webhooks.py    signed POSTs with retries and idempotency
-                 |                        |-- call.completed -> Client CRM / app  (X-VoicePilot-Signature)
-                 |                        +-- alert.created  -> Team alerts channel
-                 |-- api.py         GET /api/calls . /api/calls/{id} . /api/leads . /api/alerts  (X-API-Key)
-                 |-- dashboard.py   GET /  (HTML table, masked phones)
-                 +-- SQLAlchemy async: SQLite in dev/tests . PostgreSQL 17 in docker-compose/CI/prod
-```
 
-Call flow in short: Twilio terminates the call, validates our webhook, and opens a
-ConversationRelay WebSocket; Twilio does speech recognition and text-to-speech (ElevenLabs
-voices can be selected via `RELAY_VOICE`) and sends us text prompts. Our `AgentSession` runs a
-tool-calling loop against any OpenAI-compatible chat-completions endpoint. When the call ends,
-`finalize_call` summarizes the transcript once and hands the outcome to `WebhookDispatcher`.
+**Why ConversationRelay?** Twilio owns the phone, the speech recognition, the voices (`RELAY_VOICE`) and barge-in; this server only exchanges JSON text. The whole business layer — tools, lead scoring, TCPA window, opt-outs, persistence, webhooks — is pure Python and fully testable without telephony (`tests/`). The LLM is an adapter (`LLM_BASE_URL` + `LLM_MODEL`): swap in any OpenAI-compatible provider. ElevenLabs Agents is the right pick when fastest-launch-on-a-managed-platform outweighs custom orchestration; OpenAI Realtime when raw audio control outweighs the moving parts. For a phone-first intake workflow where TCPA correctness matters more than milliseconds of prosody, ConversationRelay is the pragmatic choice — details in the [design spec](docs/specs/2026-12-28-voicepilot-mvp-design.md).
 
-## Why Twilio ConversationRelay
-
-**Recommended for this use case.** Twilio owns the telephony, ASR, TTS and barge-in handling;
-our server only exchanges JSON text over a WebSocket. That means:
-
-- the business logic — tools, lead scoring, TCPA window, opt-outs, persistence, webhooks —
-  stays in Python and is fully testable without telephony (see `tests/`);
-- far less failure surface than bridging raw audio yourself (Media Streams): no audio
-  buffers, jitter, codec or VAD tuning in our process;
-- native Twilio features we need: `<Dial>` transfer, status callbacks, outbound REST calls,
-  request signature validation, and ElevenLabs-quality voices through `RELAY_VOICE`;
-- the LLM is an adapter (`OpenAICompatibleLLM`: `LLM_BASE_URL` + `LLM_MODEL`), so the brain
-  can be swapped for any OpenAI-compatible provider without touching the voice layer.
-
-**When to pick ElevenLabs Agents instead:** if the priority is the fastest possible launch on
-a managed platform (hosted agent configuration, voices and telephony integrations built in)
-and you do not need custom orchestration, a custom database/TCPA engine or signed webhooks in
-your own backend. Trade-off: less control over the tool loop, data path and compliance logic.
-
-**When to pick OpenAI Realtime instead:** if you need native speech-to-speech with the lowest
-latency and the richest prosody, and you are prepared to own the raw audio pipeline
-(WebRTC/Media Streams bridging, interruption and state handling). Trade-off: more moving parts
-and more audio engineering than the text-only ConversationRelay contract.
-
-For a phone-first intake workflow where correctness, TCPA compliance and clean webhook/API
-integration matter more than milliseconds of prosody, ConversationRelay is the pragmatic
-choice.
-
-## Quickstart
+## 🚀 Quickstart
 
 Requirements: Python 3.11+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-uv sync
-uv run python -m voicepilot.simulate --scenario qualify
-uv run uvicorn voicepilot.main:app --port 8185
-# dashboard: http://localhost:8185/   health: http://localhost:8185/health
+uv sync                                          # install
+uv run python -m voicepilot.simulate --scenario qualify   # full call replay, zero credentials
+uv run uvicorn voicepilot.main:app --port 8185   # dashboard → http://localhost:8185/
 ```
 
-Docker Compose (app + PostgreSQL 17):
+With PostgreSQL 17:
 
 ```bash
-docker compose up --build
-# app: http://localhost:8000/  (Postgres is published on localhost:5433)
+docker compose up --build    # app on :8000 · postgres on :5433
 ```
 
 ### Offline simulator
 
-`voicepilot.simulate` replays a scripted call through the real `AgentSession`, tools,
-`finalize_call` and `WebhookDispatcher`, using `FakeLLM`, `FakeTwilioClient` and an
-`httpx.MockTransport` webhook receiver. It prints the conversation, lead, outcome and signed
-webhook deliveries and exits with code 0:
+Replays scripted calls through the **real** `AgentSession`, tools, `finalize_call` and `WebhookDispatcher` (fakes included) — it prints the conversation, lead, outcome and the signed webhook deliveries:
 
 ```bash
-uv run python -m voicepilot.simulate --scenario qualify
-uv run python -m voicepilot.simulate --scenario transfer --db sqlite+aiosqlite:///./voicepilot.db
+uv run python -m voicepilot.simulate --scenario transfer              # urgent fall-risk → alert + handoff
+uv run python -m voicepilot.simulate --scenario qualify \
+  --db sqlite+aiosqlite:///./voicepilot.db                            # keep the call → see it in the dashboard
 ```
 
-| Scenario | What it demonstrates | Expected outcome |
+| Scenario | Shows | Outcome |
 |---|---|---|
-| `qualify` | lead qualification, scoring and partial updates | `qualified` |
-| `form` | 7-field intake form + callback scheduling | `callback_requested` |
-| `followup` | busy caller asks for a callback (TCPA-scheduled) | `callback_requested` |
-| `transfer` | urgent fall risk: alert + transfer to a human | `transferred` |
-| `callback` | services/pricing question, callback tomorrow | `callback_requested` |
-| `voicemail` | call reaches an answering machine | `voicemail` |
+| `qualify` | lead qualification + scoring | ✅ `qualified` |
+| `form` | 7-field intake form + callback scheduling | ✅ `callback_requested` |
+| `followup` | busy caller asks for a callback (TCPA-scheduled) | ✅ `callback_requested` |
+| `transfer` | urgent fall risk → alert + transfer to human | 🔁 `transferred` |
+| `callback` | services/pricing question, callback tomorrow | ✅ `callback_requested` |
+| `voicemail` | call reaches an answering machine | 📼 `voicemail` |
 
-`--db` is an optional SQLAlchemy URL; without it a temporary SQLite file is created and
-removed. Run the simulator against `sqlite+aiosqlite:///./voicepilot.db` (the server's default
-database) to see simulated calls in the dashboard and admin API.
+## 🧠 Agent tools
 
-## Environment variables
+One system prompt (persona "Maya"), one tool loop (max 4 rounds), six tools with OpenAI function-calling schemas:
 
-Copy `.env.example` to `.env` and adjust. Settings are read from the environment / `.env`
-with flat names (no prefix).
+| Tool | Effect | Returns |
+|---|---|---|
+| `lookup_caller` | normalizes phone to E.164, finds a known lead | found / not found |
+| `qualify_lead` | upserts the lead, computes `lead_score()` (name+phone+care_needs 20 each, state+zip 15, urgency 10) | `qualified`, `score`, `missing_fields` |
+| `record_form_answer` | validates against the loaded form and saves | `progress: "3/7"`, `next_question` |
+| `schedule_followup` | opt-out check + TCPA window recompute, stores callback | `due_at` or `opted_out` |
+| `alert_team` | creates an `urgent_help` alert (webhook if configured) | `alert_id`, `sent` |
+| `transfer_to_human` | marks the call for `<Dial>` handoff with a reason | `transfer: requested` |
+
+## 🔌 HTTP & WebSocket surface
+
+| Endpoint | Auth | What it does |
+|---|---|---|
+| `GET /health` | public | service + database + LLM mode health |
+| `GET /` | public | minimal HTML dashboard (masked phones) |
+| `POST /webhooks/twilio/voice` | Twilio signature | validates signature, creates the call, returns `ConversationRelay` TwiML |
+| `WS /ws/relay/{call_id}` | Twilio | ConversationRelay protocol: greeting, replies, interruption cancel, finalization |
+| `POST /webhooks/twilio/connect/{id}` | Twilio signature | `<Dial>` human if transferred, else `<Hangup/>` (idempotent) |
+| `POST /webhooks/twilio/status` | Twilio signature | monotonic status updates; triggers finalization when the call ends |
+| `GET /api/calls[/{id}]` · `/api/leads` · `/api/alerts` | `X-API-Key` | admin API, phones masked, `401` on bad key |
+
+**Outbound webhook (`call.completed`):** body is `{"event","call_id","from_number","summary","outcome"}` with headers `X-VoicePilot-Event`, `X-VoicePilot-Delivery` and `X-VoicePilot-Signature = hex(HMAC-SHA256(body, WEBHOOK_SIGNING_SECRET))`. Delivery is idempotent (`call.completed:{call_id}`), retried up to **3** attempts with backoff on network errors / 5xx / 429, and other 4xx fail without retry. Verify signature client-side:
+
+```python
+from voicepilot.security import verify_signature
+verify_signature(secret, body, signature)  # True only for the exact bytes posted
+```
+
+The `CallOutcome` pydantic model: `intent` · `summary` · `outcome` (`qualified` | `callback_requested` | `transferred` | `information_only` | `not_qualified` | `voicemail` | `unknown`) · `urgency` · `needs_followup` · `key_points` · `red_flags` — strict JSON from the LLM with a deterministic fallback when parsing fails.
+
+## 🛡️ Compliance & privacy posture
+
+- **Calling window** — outbound follow-ups dial only **8:00–21:00** in the recipient's timezone; a due call outside the window is deferred to the next 8:00 local (DST-crossing tested).
+- **DNC / opt-out** — `opt_outs` are never scheduled and queued follow-ups are skipped at dial time; phones normalize to E.164 at every boundary so `(305) 555-0123` ≡ `3055550123` ≡ `+13055550123`.
+- **Masked phones** — `***1234` in the API, dashboard and CLI; full numbers exist only where dialing/lookups need them.
+- **No audio stored** — text turns only; Twilio handles call audio. The greeting discloses the AI assistant.
+- **Signed & idempotent delivery** — inbound Twilio webhooks fail closed on a bad/missing `X-Twilio-Signature`; outbound webhooks are HMAC-SHA256-signed, idempotent and retried.
+- **HIPAA-aware, not HIPAA-compliant** — no audio, masked phones, no phone numbers in logs; a BAA + client-managed encryption is the next step for real PHI.
+
+## ⚙️ Configuration
+
+Copy `.env.example` → `.env`. Flat names, no prefix:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `APP_NAME` | `voicepilot` | Service name reported by `/health` |
-| `ENV` | `dev` | Environment label (`dev`, `staging`, `prod`) |
-| `DATABASE_URL` | `sqlite+aiosqlite:///./voicepilot.db` | Async SQLAlchemy URL; use `postgresql+asyncpg://...` in production (`postgres://` and `postgresql://` are normalized to `postgresql+asyncpg://`) |
-| `PUBLIC_BASE_URL` | `http://localhost:8000` | Public HTTPS base URL; used to sign/validate Twilio webhooks and build `wss://` relay URLs |
-| `TWILIO_ACCOUNT_SID` | empty | Twilio account SID (enables real outbound calls) |
-| `TWILIO_AUTH_TOKEN` | empty | Twilio auth token; also used to validate `X-Twilio-Signature` |
-| `TWILIO_FROM_NUMBER` | `+15550100000` | Twilio sender number for outbound follow-up calls (E.164) |
-| `TWILIO_VALIDATE_SIGNATURE` | `true` | Validate `X-Twilio-Signature` on Twilio webhooks (keep `true` in production) |
-| `HUMAN_TRANSFER_NUMBER` | `+15550100001` | Number dialed by `<Dial>` when a transfer is requested |
-| `ADMIN_API_KEY` | `dev-admin-key` | Required `X-API-Key` header for `/api/*`; empty disables access |
-| `WEBHOOK_SIGNING_SECRET` | `dev-webhook-secret` | HMAC-SHA256 key for outbound `X-VoicePilot-Signature` |
-| `CLIENT_WEBHOOK_URL` | empty | Where `call.completed` is delivered; empty disables delivery |
-| `ALERTS_WEBHOOK_URL` | empty | Where `alert.created` is delivered; empty leaves alerts `pending` |
-| `LLM_API_KEY` | empty | API key for the OpenAI-compatible LLM; empty forces `FakeLLM` |
-| `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible chat-completions base URL |
-| `LLM_MODEL` | `gpt-4.1-mini` | Model name passed to the LLM |
-| `LLM_USE_FAKE` | `true` | `true` uses `FakeLLM` (no network); set `false` with `LLM_API_KEY` for real replies |
-| `RELAY_VOICE` | `en-US-Journey-O` | ConversationRelay voice passed in TwiML |
-| `RELAY_LANGUAGE` | `en-US` | ConversationRelay language passed in TwiML |
-| `DEFAULT_TIMEZONE` | `America/New_York` | Default recipient timezone for the TCPA calling window |
+| `DATABASE_URL` | `sqlite+aiosqlite:///./voicepilot.db` | use `postgresql+asyncpg://…` in production (`postgres://` auto-normalizes) |
+| `PUBLIC_BASE_URL` | `http://localhost:8000` | signs/validates Twilio webhooks, builds `wss://` relay URL |
+| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` | empty | enables real outbound calls + signature validation |
+| `TWILIO_FROM_NUMBER` | `+15550100000` | sender number for follow-up calls (E.164) |
+| `TWILIO_VALIDATE_SIGNATURE` | `true` | keep `true` in production |
+| `HUMAN_TRANSFER_NUMBER` | `+15550100001` | `<Dial>` target on transfer |
+| `ADMIN_API_KEY` | `dev-admin-key` | required `X-API-Key` for `/api/*` (empty = locked) |
+| `WEBHOOK_SIGNING_SECRET` | `dev-webhook-secret` | HMAC key for `X-VoicePilot-Signature` |
+| `CLIENT_WEBHOOK_URL` | empty | where `call.completed` goes (empty disables) |
+| `ALERTS_WEBHOOK_URL` | empty | where `alert.created` goes (alerts stay `pending`) |
+| `LLM_API_KEY` · `LLM_BASE_URL` · `LLM_MODEL` | · / `https://api.openai.com/v1` / `gpt-4.1-mini` | OpenAI-compatible brain |
+| `LLM_USE_FAKE` | `true` | `true` → `FakeLLM`, zero network |
+| `RELAY_VOICE` · `RELAY_LANGUAGE` | `en-US-Journey-O` / `en-US` | ConversationRelay voice handed to Twilio |
+| `DEFAULT_TIMEZONE` | `America/New_York` | default recipient timezone for the TCPA window |
 
-## HTTP and WebSocket endpoints
+## ☁️ Deployment
 
-| Method and path | Auth | Behavior |
-|---|---|---|
-| `GET /health` | public | `200` `{"status":"ok","service":"voicepilot","components":{"database":"ok","llm":"fake"\|"configured","twilio_signature_validation":true\|false}}`; `503` with `"status":"degraded"` and `"database":"error"` when the `SELECT 1` database check fails. |
-| `POST /webhooks/twilio/voice[?followup_id=...]` | Twilio signature | Form-encoded `CallSid`, `From`, `To`. Validates `X-Twilio-Signature` against `{PUBLIC_BASE_URL}{path}[?query]`; invalid or missing `TWILIO_AUTH_TOKEN` -> `403`; missing/empty `From` or `To` -> `400 {"detail":"missing From/To"}` without creating a call. Creates (or reuses by `CallSid`) the call and returns XML `<Response><Connect action="{base}/webhooks/twilio/connect/{call_id}"><ConversationRelay url="{wss}/ws/relay/{call_id}" voice="..." language="..." /></Connect></Response>`. With `followup_id`, the call is `outbound` and a still-`scheduled` follow-up becomes `placed`. |
-| `POST /webhooks/twilio/connect/{call_id}` | Twilio signature | After the relay closes. If `transfer_requested` -> `<Response><Dial>{HUMAN_TRANSFER_NUMBER}</Dial></Response>` with status `transferred` and `ended_at` set; otherwise `<Response><Hangup/></Response>` and status `completed` (idempotent). |
-| `POST /webhooks/twilio/status` | Twilio signature | `CallSid`, `CallStatus`. Updates status by `twilio_call_sid` monotonically: `completed`/`failed`/`transferred` are terminal and never overwritten, and `in_progress` is never downgraded back to `queued` (a transferred call keeps its status). On `completed`/`failed` with no `outcome_json`, runs `finalize_call`. |
-| `WS /ws/relay/{call_id}` | none (unguessable call id) | ConversationRelay protocol: `setup` -> greeting; `prompt` -> agent reply (prompts with `last: false` are ignored as partial transcripts; malformed frames are ignored); `interrupt` cancels the in-flight reply and records `caller interrupted`; `dtmf` recorded; `end`/disconnect marks the call completed and finalizes it once. When a tool requested a transfer, the server sends `{"type":"end","handoffData":"{\"reason\": ...}"}` after the reply and closes the socket so Twilio calls `/connect/{call_id}` (`<Dial>`); the call is not overwritten to `completed`. |
-| `GET /api/calls?limit=50` | `X-API-Key` | `[{id, direction, from_number, to_number, status, started_at, ended_at, outcome, summary}]`, newest first; `limit` clamped to 1–200. Phones masked (`***1234`). |
-| `GET /api/calls/{call_id}` | `X-API-Key` | `{call, transcript:[{role, text, interrupted, created_at}], lead, form_answers:{form_id:{field:answer}}, followups:[{id, phone, reason, status, due_at, attempts}], alerts:[{id, kind, message, status, created_at}]}`. `404 {"detail":"call not found"}` if unknown. |
-| `GET /api/leads` | `X-API-Key` | List of `{id, full_name, phone, care_needs, state, urgency, qualified, score}` with masked phones. |
-| `GET /api/alerts` | `X-API-Key` | List of `{id, call_id, kind, message, status, created_at}`. |
-| `GET /` | public | Minimal HTML dashboard: recent calls (max 50) with masked phones, status, outcome label and summary. No JavaScript. |
+The image is `python:3.12-slim` running `uv sync --frozen --no-dev`; uvicorn binds `$PORT`.
 
-API key checks use `hmac.compare_digest`; a missing or wrong `X-API-Key` returns
-`401 {"detail":"invalid api key"}` (an empty configured key rejects everything).
+**Render (blueprint)** — `render.yaml` defines the web service + free PostgreSQL (`DATABASE_URL` is wired automatically, `postgres://` schemes normalize themselves). Render → **New → Blueprint** → fill the `sync: false` secrets (`PUBLIC_BASE_URL`, Twilio credentials, `ADMIN_API_KEY`, `WEBHOOK_SIGNING_SECRET`, `CLIENT_WEBHOOK_URL`, `ALERTS_WEBHOOK_URL`, `LLM_API_KEY`). It deploys with `LLM_USE_FAKE=true` so the first boot needs nothing; for real calls flip it to `false` with real credentials.
 
-The post-call summary LLM writes a `CallOutcome`: `intent`, `summary`, `outcome`, `urgency`,
-`needs_followup`, `key_points`, `red_flags`. `outcome` is one of `qualified`,
-`callback_requested`, `transferred`, `information_only`, `not_qualified`, `voicemail`,
-`unknown`.
-
-## Agent tools
-
-| Tool | Arguments | Effect | Returns |
-|---|---|---|---|
-| `lookup_caller` | `{phone}` | Normalizes the phone to E.164 and finds the latest lead with that phone | `{"found": bool, "full_name"?, "care_needs"?, "state"?}`; invalid phone -> `{"ok": false, "error": "invalid phone"}` |
-| `qualify_lead` | `{full_name?, phone?, relationship?, care_needs?, state?, zip?, urgency?: high\|medium\|low\|none, consent?: bool}` | Upserts the call's lead (normalizing a supplied phone to E.164), merges partial updates, computes `lead_score()` | `{"ok": true, "qualified": bool, "score": int, "missing_fields": [...]}`; invalid phone -> `{"ok": false, "error": "invalid phone"}` |
-| `record_form_answer` | `{field_key, answer}` | Validates the field against the loaded form and saves the answer | `{"ok": true, "saved": true, "progress": "3/7", "next_question": "..."\|null}`; unknown field -> `{"ok": false, "error": "unknown field: ..."}` |
-| `schedule_followup` | `{phone, reason, due_in_hours?: number}` | Normalizes the phone to E.164, then `FollowupService.schedule` (opt-out check + TCPA window) | `{"ok": true, "scheduled": true, "followup_id", "due_at": "<iso utc>"}`; opted out -> `{"ok": true, "scheduled": false, "reason": "opted_out"}`; invalid phone -> `{"ok": false, "error": "invalid phone"}` |
-| `alert_team` | `{message, urgency?: high\|medium\|low}` | Creates an `urgent_help` alert and delivers it via `alerts_webhook_url` when configured | `{"ok": true, "alert_id", "sent": bool}` |
-| `transfer_to_human` | `{reason}` | Marks the call `transfer_requested` with a handoff reason; the relay then sends `{"type":"end","handoffData":...}` after the reply and closes the socket | `{"ok": true, "transfer": "requested"}` |
-
-Lead scoring: `full_name` 20, `phone` 20, `care_needs` 20, `state` 15, `zip` 15,
-`urgency in {high, medium}` 10. A lead is `qualified` when `full_name`, `phone`, `care_needs`
-are present and `urgency != "none"`.
-
-## TCPA, DNC and privacy
-
-- **Calling window** — outbound follow-ups are only placed between 8:00 and 21:00 in the
-  recipient's local timezone (`CALLING_START = 08:00`, `CALLING_END = 21:00`, exclusive).
-  The window is applied when scheduling (`next_calling_window`) and checked again at dial
-  time in `FollowupService.place`: a due follow-up that falls outside the window is deferred
-  to the next 8:00 local instead of being dialed.
-- **Opt-out / DNC** — phones in the `opt_outs` table are never scheduled (`schedule` returns
-  `None`, the tool reports `opted_out`) and a queued follow-up is marked `skipped` at
-  placement time. Phone numbers are normalized to E.164 (`voicepilot/phone.py`) at the tool,
-  follow-up and repository boundaries, so `"(305) 555-0123"`, `"3055550123"` and
-  `"+13055550123"` all match the same opt-out, lead and follow-up records.
-- **Masked phones** — phone fields in the admin API, dashboard and simulator output are
-  masked to their last four digits (`***1234`); full numbers exist only in the database where
-  needed for dialing and lookups, and are not printed by logs or the CLI. Free-text
-  transcript/summary fields are not redacted and may contain phone numbers dictated by
-  callers. Outbound `call.completed` payloads carry the full `from_number` for the client's
-  own CRM matching (signed, over TLS).
-- **No audio stored** — VoicePilot stores text turns only; call audio is handled by Twilio
-  and never saved by our service. The greeting tells callers the call is handled by an AI
-  assistant and may be recorded for quality.
-- **Webhook authenticity** — inbound Twilio webhooks are validated against
-  `X-Twilio-Signature` and fail closed when `TWILIO_AUTH_TOKEN` is missing. Outbound
-  webhooks carry `X-VoicePilot-Signature`, the hex HMAC-SHA256 of the exact request body
-  keyed with `WEBHOOK_SIGNING_SECRET`; verify it with `voicepilot.security.verify_signature`.
-  Deliveries are idempotent (`call.completed:{call_id}`) and made up to 3 attempts
-  (1 initial + 2 retries) with backoff on network errors, 5xx and 429; other 4xx responses
-  fail without retry.
-- **HIPAA-aware, not HIPAA-compliant** — the MVP minimizes PHI exposure (masked phones, no
-  audio, no phone numbers in logs), but there is no BAA, no field-level encryption and no
-  retention policy yet. A BAA with Twilio and the LLM provider plus client-managed encryption
-  are the next step before handling real PHI.
-
-## Testing and quality
-
-```bash
-uv run pytest -q
-uv run ruff check .
-uv run ruff format --check .
-uv run pyright
-```
-
-All tests are offline: a temporary SQLite database per test, `FakeLLM` or `httpx.MockTransport`
-for the LLM, webhooks and an in-memory `FakeTwilioClient`. Coverage includes Twilio signature
-validation and TwiML, the ConversationRelay WebSocket (greeting, prompt/reply, interruption
-cancelling in-flight replies, finalization on end), TCPA window edge cases (DST, day
-rollover), JSON and PDF forms, every tool (success, unknown field, exception -> JSON error),
-the agent tool loop/max rounds, post-call parsing/fallback/idempotency, signed webhook
-retries, phone normalization to E.164, the admin API (401/200/404, masking), the dashboard
-(masked phones only) and the CLI simulator for every scenario. CI (`.github/workflows`) runs
-lint, format, pyright and pytest plus a PostgreSQL 17 job (`pytest -k "not slow"` with
-`DATABASE_URL=postgresql+asyncpg://voicepilot:voicepilot@localhost:5432/voicepilot`) that
-runs `tests/test_postgres.py` against a real PostgreSQL 17 service (call/turn UTC datetime
-roundtrip, leads/form answers/opt-outs, atomic finalization claim and concurrent
-`finalize_call`, and duplicate webhook-delivery inserts). Locally that module is skipped
-unless `DATABASE_URL` points at PostgreSQL.
-
-## Deployment
-
-### Production environment variables
-
-Set these on whichever platform you use:
-
-```text
-DATABASE_URL=postgresql+asyncpg://<user>:<password>@<host>:5432/<database>
-LLM_USE_FAKE=false
-LLM_API_KEY=<key>                          # plus optional LLM_BASE_URL / LLM_MODEL
-TWILIO_ACCOUNT_SID=<sid>
-TWILIO_AUTH_TOKEN=<token>
-TWILIO_FROM_NUMBER=+1XXXXXXXXXX
-HUMAN_TRANSFER_NUMBER=+1XXXXXXXXXX
-PUBLIC_BASE_URL=https://<public-host>
-CLIENT_WEBHOOK_URL=https://<client-crm>/voicepilot/webhook
-ALERTS_WEBHOOK_URL=https://<team-alerts>/hook
-ADMIN_API_KEY=<long random secret>
-WEBHOOK_SIGNING_SECRET=<long random secret>
-TWILIO_VALIDATE_SIGNATURE=true
-```
-
-`ENV=prod`, `RELAY_VOICE`, `RELAY_LANGUAGE` and `DEFAULT_TIMEZONE` can stay at their defaults.
-In Twilio, point the phone number's Voice webhook (HTTP POST) to
-`${PUBLIC_BASE_URL}/webhooks/twilio/voice` and the status callback to
-`${PUBLIC_BASE_URL}/webhooks/twilio/status`.
-
-### Render (Blueprint)
-
-[`render.yaml`](render.yaml) defines a free Docker web service (`voicepilot`, health check
-`/health`) plus a free PostgreSQL database (`voicepilot-db`). Push the repository to GitHub,
-then in Render choose **New -> Blueprint**, select the repo and fill in the `sync: false`
-secrets (`PUBLIC_BASE_URL`, Twilio credentials, `HUMAN_TRANSFER_NUMBER`, `ADMIN_API_KEY`,
-`WEBHOOK_SIGNING_SECRET`, `CLIENT_WEBHOOK_URL`, `ALERTS_WEBHOOK_URL`, `LLM_API_KEY`). The
-blueprint works as-is: `DATABASE_URL` is wired to the database's `connectionString`, and the
-app normalizes Render's `postgres://` / `postgresql://` URL to the `postgresql+asyncpg://`
-async driver scheme automatically (`Settings._normalize_database_url`).
-
-`LLM_USE_FAKE` is pinned to `"true"` in `render.yaml` so the first deploy works without any
-credentials (the service answers with the `FakeLLM`). **For production**, change that value
-to `"false"` in `render.yaml` and redeploy the blueprint, and make sure the production values
-are set on the `voicepilot` service: `LLM_API_KEY`, `TWILIO_ACCOUNT_SID`,
-`TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `HUMAN_TRANSFER_NUMBER`, `PUBLIC_BASE_URL`
-(`https://<service>.onrender.com`), `CLIENT_WEBHOOK_URL`, `ALERTS_WEBHOOK_URL`,
-`ADMIN_API_KEY` and `WEBHOOK_SIGNING_SECRET`. The `sync: false` entries are filled in the
-Render dashboard (or when the blueprint is first created); the `value:` entries such as
-`LLM_USE_FAKE` are Blueprint-managed, so they are changed by editing `render.yaml` and
-redeploying. Free services sleep when idle, so the first request after a pause is slow; run
-the simulator locally to see the call flow without any cloud dependency.
-
-### Fly.io
+**Fly.io**
 
 ```bash
 fly launch --dockerfile Dockerfile --no-deploy
 fly postgres create --name voicepilot-db
-fly postgres attach voicepilot-db --app voicepilot   # sets DATABASE_URL; postgres:// is normalized to postgresql+asyncpg://
-fly secrets set --app voicepilot \
-  PUBLIC_BASE_URL=https://voicepilot.fly.dev \
-  LLM_USE_FAKE=false LLM_API_KEY=... \
-  TWILIO_ACCOUNT_SID=... TWILIO_AUTH_TOKEN=... TWILIO_FROM_NUMBER=+1... \
-  HUMAN_TRANSFER_NUMBER=+1... \
+fly postgres attach voicepilot-db --app voicepilot
+fly secrets set --app voicepilot PUBLIC_BASE_URL=https://voicepilot.fly.dev LLM_USE_FAKE=false LLM_API_KEY=... \
+  TWILIO_ACCOUNT_SID=... TWILIO_AUTH_TOKEN=... TWILIO_FROM_NUMBER=+1... HUMAN_TRANSFER_NUMBER=+1... \
   CLIENT_WEBHOOK_URL=https://... ALERTS_WEBHOOK_URL=https://... \
   ADMIN_API_KEY=... WEBHOOK_SIGNING_SECRET=... TWILIO_VALIDATE_SIGNATURE=true
 fly deploy --app voicepilot --dockerfile Dockerfile
 ```
 
-The image is `python:3.12-slim` with `uv sync --frozen --no-dev`; uvicorn binds to `$PORT`
-(set `[env] PORT = "8000"` in `fly.toml` if needed).
+**Twilio console** — point the number's Voice webhook to `${PUBLIC_BASE_URL}/webhooks/twilio/voice` and the status callback to `${PUBLIC_BASE_URL}/webhooks/twilio/status`.
 
-### Docker Compose with PostgreSQL
-
-```bash
-docker compose up --build
-curl http://localhost:8000/health
-```
-
-`docker-compose.yml` starts `postgres:17-alpine` and the app with
-`DATABASE_URL=postgresql+asyncpg://voicepilot:voicepilot@db:5432/voicepilot`; the database is
-also exposed on host port `5433`. Tables are created automatically on startup.
-
-## Demo and video script (2–3 minutes)
-
-**0:00–0:20 — Problem.** "A home-care agency misses and repeats intake calls all day. VoicePilot
-answers with Maya, qualifies the lead, walks through the intake form, schedules callbacks within
-TCPA hours, alerts the team and transfers urgent calls to a person — then sends a signed result
-back to the CRM."
-
-**0:20–0:55 — Offline call replay.**
+## 🧪 Testing & quality
 
 ```bash
-uv run python -m voicepilot.simulate --scenario qualify --db sqlite+aiosqlite:///./voicepilot.db
-uv run python -m voicepilot.simulate --scenario transfer
+uv run pytest -q            # offline: temp SQLite per test, fakes for LLM/Twilio/webhooks
+uv run ruff check . && uv run ruff format --check .
+uv run pyright
 ```
 
-Show the `Caller:` / `Maya:` turns, the masked `Lead: {...}` (score 100, `qualified: true`),
-the `Outcome: {...}` JSON and `Webhook: call.completed -> 200 (signed)` (and `alert.created`
-for `transfer`). Point out that it ran with no API keys.
+CI runs lint + format + pyright + pytest on SQLite, **plus** a PostgreSQL 17 service job (UTC datetime roundtrips, atomic finalization claim under concurrency, duplicate webhook-delivery inserts). Coverage includes Twilio signatures and TwiML, the ConversationRelay WebSocket (interruption cancels in-flight replies), TCPA window edge cases (DST, day rollover), JSON + PDF forms, every tool, the agent loop, post-call parsing/fallback/idempotency, signed webhook retries, phone normalization, the admin API and the CLI simulator.
 
-**0:55–1:30 — Server, dashboard and admin API.**
+## ⚠️ Known limitations
 
-```bash
-uv run uvicorn voicepilot.main:app --port 8185
-# browser: http://localhost:8185/        -> masked table: ***0001, completed, qualified, summary
-curl -s -H "X-API-Key: dev-admin-key" http://localhost:8185/api/calls
-curl -s -H "X-API-Key: dev-admin-key" http://localhost:8185/api/calls/<call_id>
-curl -s -H "X-API-Key: dev-admin-key" http://localhost:8185/api/leads
-curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8185/api/calls   # 401
-```
+- **Real calls need real accounts** — Twilio credentials, public HTTPS URL and an LLM key; the repo is ready, the final wiring is manual.
+- **ConversationRelay protocol drift** — implemented from the public docs; minor version differences may need adjustment.
+- **PDF forms are text-only** — `pypdf` reads embedded text; no OCR, no upload endpoint in the MVP (the bundled `forms/sample_intake.json` ships for calls).
+- **No follow-up scheduler loop** — follow-ups store a TCPA-adjusted `due_at` but nothing re-checks them automatically in the MVP, and `attempts` has no cap.
+- **Crash window in finalization** — the `_pending` claim recovers from concurrent finalizers, but a hard crash right after the claim leaves `outcome: null` until a manual re-finalize.
+- **Single-tenant demo auth** — one shared `X-API-Key`, no per-user login or billing.
 
-Show the call detail JSON: transcript, lead, form answers, follow-ups and alerts, with every
-phone masked.
+## 📚 Docs
 
-**1:30–2:05 — Signed webhooks.** Explain `X-VoicePilot-Signature = hex(HMAC-SHA256(body))`
-and verify a captured body on the receiver side:
-
-```bash
-uv run python - <<'PY'
-from voicepilot.security import verify_signature
-
-body = b'{"event":"call.completed","call_id":"...","from_number":"+15551230001","summary":"...","outcome":{...}}'
-signature = "<X-VoicePilot-Signature header from the request>"
-print(verify_signature("dev-webhook-secret", body, signature))  # True for the exact bytes
-PY
-```
-
-Mention retries (3 attempts with backoff on 5xx/429/network) and idempotency by
-`call.completed:{call_id}`.
-
-**2:05–2:40 — TCPA follow-up window.**
-
-```bash
-uv run python -m voicepilot.simulate --scenario followup
-uv run python - <<'PY'
-from datetime import UTC, datetime
-from voicepilot.followups import is_within_calling_window, next_calling_window
-
-late = datetime(2027, 1, 5, 2, 30, tzinfo=UTC)  # 21:30 on Jan 4 in New York
-print(is_within_calling_window(late, "America/New_York"))  # False
-print(next_calling_window(late, "America/New_York"))       # 13:00 UTC = 08:00 local, Jan 5
-PY
-```
-
-Close with deployment (`render.yaml` blueprint or `docker compose up --build`) and the
-HIPAA-aware privacy posture (masked phones, no audio stored, BAA next).
-
-## Known limitations
-
-- **Real calls need real accounts.** Connecting a live phone number requires a Twilio number
-  and credentials, a public HTTPS URL and an LLM key; the repository is ready, but the final
-  wiring (Twilio console webhook URLs, `PUBLIC_BASE_URL`) is manual.
-- **ConversationRelay protocol drift.** The WebSocket handling follows the public
-  ConversationRelay documentation; small version differences may need adjustment when the
-  first real number is connected.
-- **PDF extraction is text-only.** `pypdf` reads embedded text from text-based PDFs, not
-  scanned forms (OCR is out of scope). The PDF loader (`form_from_pdf`) exists and is tested,
-  but there is no upload endpoint in the MVP; calls use the bundled
-  `forms/sample_intake.json` (7 fields).
-- **Stale finalization marker.** Before summarizing, `finalize_call` atomically writes
-  `{"_pending": true}` to `calls.outcome_json` so that concurrent finalizers (relay `end` vs
-  Twilio `/status`) run the LLM and webhook exactly once. If summarizing or delivering
-  raises, the claim is released so a later finalize can retry. If the process crashes after
-  that claim and before the outcome is saved, the call stays pending: later finalize attempts
-  return without work, and the API/dashboard show `outcome: null` / `—`. There is no
-  automatic stale-claim expiry in the MVP; recovery is to clear `calls.outcome_json` to
-  `NULL` for that call (one-off SQL or script) and then trigger finalization again: resend
-  the Twilio `POST /webhooks/twilio/status` webhook as a validly signed request, or run a
-  one-off script that calls `finalize_call` for the call.
-- **No follow-up scheduler or attempt cap.** Follow-ups are stored with a TCPA-adjusted
-  `due_at` and `FollowupService.place()` re-checks the window and opt-out list at dial time
-  (and only dials follow-ups still in `scheduled` status), but nothing in the MVP runs a
-  background loop that calls `place()` when a follow-up comes due; `attempts` is counted on
-  every placed call without a maximum-attempts limit.
-- **Default brain is fake.** With `LLM_USE_FAKE=true` (or no `LLM_API_KEY`) the agent replies
-  with `FakeLLM` defaults; set `LLM_USE_FAKE=false` and `LLM_API_KEY` for real conversations.
-- **Single-tenant demo auth.** The admin API has one shared `X-API-Key` and the dashboard is
-  public (masked phones only) per spec — there is no per-user login, billing or CRM-specific
-  integration in the MVP.
-- **HIPAA.** No audio is stored and logs avoid full phone numbers, but formal HIPAA
-  compliance (BAA, managed encryption, retention) is a follow-up step with the client.
+- [Design spec (MVP)](docs/specs/2026-12-28-voicepilot-mvp-design.md) — architecture, WS protocol, contracts and decisions.
+- [Requirements & traceability](docs/requirements/voice-ai-agent-expert-requisitos.md) — requirement → feature.
+- [Implementation plan](docs/superpowers/plans/2026-12-28-voicepilot-mvp.md).
