@@ -1,0 +1,55 @@
+{
+  "form_id": "home_care_intake",
+  "title": "Home Care Intake",
+  "fields": [
+    {
+      "key": "full_name",
+      "label": "Full name",
+      "question": "May I start with your full name?",
+      "required": true,
+      "validation": null
+    },
+    {
+      "key": "date_of_birth",
+      "label": "Date of birth",
+      "question": "What is your date of birth?",
+      "required": true,
+      "validation": null
+    },
+    {
+      "key": "relationship",
+      "label": "Relationship",
+      "question": "Are you calling for yourself or for a family member?",
+      "required": true,
+      "validation": null
+    },
+    {
+      "key": "care_needs",
+      "label": "Care needs",
+      "question": "What kind of help does the person need at home?",
+      "required": true,
+      "validation": null
+    },
+    {
+      "key": "living_situation",
+      "label": "Living situation",
+      "question": "Do they live alone or with someone?",
+      "required": true,
+      "validation": null
+    },
+    {
+      "key": "urgency",
+      "label": "Urgency",
+      "question": "How soon do they need care — right away, this week, or just planning ahead?",
+      "required": true,
+      "validation": null
+    },
+    {
+      "key": "insurance_provider",
+      "label": "Insurance provider",
+      "question": "Do they have health insurance? If so, which provider?",
+      "required": true,
+      "validation": null
+    }
+  ]
+}
