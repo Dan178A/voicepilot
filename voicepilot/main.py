@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from voicepilot import twilio_webhooks
 from voicepilot.config import Settings, get_settings
 from voicepilot.db import init_db
 
@@ -31,6 +32,7 @@ def create_app(
 
     app = FastAPI(title="VoicePilot", lifespan=lifespan)
     app.state.http_transport = http_transport
+    app.include_router(twilio_webhooks.router)
 
     @app.get("/health")
     async def health(request: Request) -> dict[str, Any]:
