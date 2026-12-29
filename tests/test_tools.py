@@ -268,6 +268,61 @@ async def test_qualify_lead_with_urgency_none_is_not_qualified(repo, call, setti
     assert lead.urgency == "none"
 
 
+async def test_qualify_lead_partial_call_merges_onto_existing_lead(repo, call, settings_factory):
+    ctx = make_ctx(repo, settings_factory(), call.id)
+    first = parse(
+        await execute_tool(
+            "qualify_lead",
+            {
+                "full_name": "Ana",
+                "phone": CALLER_PHONE,
+                "relationship": "self",
+                "care_needs": "daily help",
+                "urgency": "high",
+                "consent": True,
+            },
+            ctx,
+        )
+    )
+    assert first == {"ok": True, "qualified": True, "score": 70, "missing_fields": []}
+
+    second = parse(await execute_tool("qualify_lead", {"state": "FL", "zip": "33101"}, ctx))
+    assert second == {"ok": True, "qualified": True, "score": 100, "missing_fields": []}
+
+    lead = await repo.get_lead(call.id)
+    assert lead is not None
+    assert lead.full_name == "Ana"
+    assert lead.phone == CALLER_PHONE
+    assert lead.relationship == "self"
+    assert lead.care_needs == "daily help"
+    assert lead.state == "FL"
+    assert lead.zip_code == "33101"
+    assert lead.urgency == "high"
+    assert lead.consent is True
+    assert lead.qualified is True
+    assert lead.score == 100
+
+
+async def test_qualify_lead_partial_call_keeps_missing_fields_of_merged_state(
+    repo, call, settings_factory
+):
+    ctx = make_ctx(repo, settings_factory(), call.id)
+    await execute_tool(
+        "qualify_lead", {"full_name": "Ana", "phone": CALLER_PHONE, "urgency": "high"}, ctx
+    )
+    second = parse(await execute_tool("qualify_lead", {"care_needs": "daily help"}, ctx))
+    assert second == {"ok": True, "qualified": True, "score": 70, "missing_fields": []}
+    # An explicitly supplied urgency still overrides the previously stored one.
+    third = parse(await execute_tool("qualify_lead", {"urgency": "none"}, ctx))
+    assert third == {"ok": True, "qualified": False, "score": 60, "missing_fields": []}
+    lead = await repo.get_lead(call.id)
+    assert lead is not None
+    assert lead.full_name == "Ana"
+    assert lead.care_needs == "daily help"
+    assert lead.urgency == "none"
+    assert lead.consent is False
+
+
 # --- record_form_answer -----------------------------------------------------
 
 

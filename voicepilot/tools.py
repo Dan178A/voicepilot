@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from voicepilot.config import Settings
 from voicepilot.followups import FollowupService
 from voicepilot.forms import FormDefinition
-from voicepilot.models import Alert
+from voicepilot.models import Alert, Lead
 from voicepilot.repo import Repo
 from voicepilot.timeutil import ensure_utc, utcnow
 
@@ -249,6 +249,20 @@ def _missing_fields(fields: dict[str, Any]) -> list[str]:
     return [key for key in LEAD_REQUIRED_FIELDS if not fields.get(key)]
 
 
+def _lead_to_fields(lead: Lead) -> dict[str, Any]:
+    """Map stored lead columns back to the tool/scoring field keys (``zip_code`` → ``zip``)."""
+    return {
+        "full_name": lead.full_name,
+        "phone": lead.phone,
+        "relationship": lead.relationship,
+        "care_needs": lead.care_needs,
+        "state": lead.state,
+        "zip": lead.zip_code,
+        "urgency": lead.urgency,
+        "consent": lead.consent,
+    }
+
+
 def _format_validation_error(exc: ValidationError) -> str:
     parts: list[str] = []
     for err in exc.errors():
@@ -272,14 +286,21 @@ async def _dispatch(name: str, arguments: dict[str, Any], ctx: ToolContext) -> d
 
     if name == "qualify_lead":
         args = QualifyArgs.model_validate(arguments)
-        fields = args.model_dump(exclude_none=True)
-        qualified, score = lead_score(fields)
-        await ctx.repo.upsert_lead(ctx.call_id, {**fields, "qualified": qualified, "score": score})
+        # Only fields the LLM actually supplied: unset defaults must not overwrite
+        # urgency/consent captured in earlier calls.
+        provided = args.model_dump(exclude_none=True, exclude_unset=True)
+        merged: dict[str, Any] = {}
+        existing = await ctx.repo.get_lead(ctx.call_id)
+        if existing is not None:
+            merged.update(_lead_to_fields(existing))
+        merged.update(provided)
+        qualified, score = lead_score(merged)
+        await ctx.repo.upsert_lead(ctx.call_id, {**merged, "qualified": qualified, "score": score})
         return {
             "ok": True,
             "qualified": qualified,
             "score": score,
-            "missing_fields": _missing_fields(arguments),
+            "missing_fields": _missing_fields(merged),
         }
 
     if name == "record_form_answer":
