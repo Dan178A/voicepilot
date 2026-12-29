@@ -1,9 +1,10 @@
 """Repository layer: persistence operations over an async SQLAlchemy session."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from voicepilot.models import (
@@ -47,6 +48,8 @@ DELIVERY_UPDATABLE = frozenset(
         "delivered_at",
     }
 )
+# Marker written to ``calls.outcome_json`` while a finalization is in progress.
+FINALIZATION_PENDING: dict[str, Any] = {"_pending": True}
 
 
 class Repo:
@@ -114,6 +117,26 @@ class Repo:
         await self.session.commit()
         await self.session.refresh(call)
         return call
+
+    async def claim_finalization(self, call_id: str) -> bool:
+        """Atomically claim the right to finalize ``call_id``.
+
+        Sets the pending marker in ``outcome_json`` only when it is still NULL and
+        returns ``True`` iff this caller updated the row. Concurrent finalizers
+        (relay ``end`` vs the Twilio ``/status`` callback) race on this single
+        conditional UPDATE, so exactly one of them wins.
+        """
+        result = cast(
+            CursorResult[Any],
+            await self.session.execute(
+                update(Call)
+                .where(Call.id == call_id, Call.outcome_json.is_(None))
+                .values(outcome_json=FINALIZATION_PENDING)
+                .execution_options(synchronize_session=False)
+            ),
+        )
+        await self.session.commit()
+        return result.rowcount == 1
 
     async def set_outcome(self, call_id: str, summary: str, outcome: dict[str, Any]) -> Call | None:
         call = await self.get_call(call_id)

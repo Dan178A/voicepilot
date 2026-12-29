@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from voicepilot.llm import LLMClient
 from voicepilot.models import Call, Turn
-from voicepilot.repo import Repo
+from voicepilot.repo import FINALIZATION_PENDING, Repo
 from voicepilot.webhooks import WebhookDispatcher
 
 SUMMARY_MAX_CHARS = 280
@@ -83,14 +83,21 @@ async def finalize_call(
 ) -> CallOutcome | None:
     """Summarize a finished call once and deliver the signed ``call.completed`` webhook.
 
-    Idempotent: when ``call.outcome_json`` is already stored the outcome is returned
-    without calling the LLM or re-sending the webhook.
+    Idempotent and safe under concurrency: when ``call.outcome_json`` is already
+    stored the outcome is returned without calling the LLM or re-sending the
+    webhook; a pending marker means another finalization is in progress
+    (returns ``None``); otherwise the caller must win ``repo.claim_finalization``
+    (atomic conditional UPDATE) before summarizing and delivering.
     """
     call = await repo.get_call(call_id)
     if call is None:
         return None
     if call.outcome_json is not None:
+        if call.outcome_json == FINALIZATION_PENDING:
+            return None
         return CallOutcome.model_validate(call.outcome_json)
+    if not await repo.claim_finalization(call_id):
+        return None
 
     turns = await repo.list_turns(call_id)
     if not turns:

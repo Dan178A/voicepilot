@@ -1,5 +1,6 @@
 """Tests for post-call outcome extraction and finalization (spec §10)."""
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from typing import Any
@@ -253,3 +254,73 @@ async def test_fallback_outcome_uses_call_flag_not_status(repo):
     outcome = fallback_outcome(turns, call)
     assert outcome.outcome == "unknown"
     assert outcome.summary == "Call completed."
+
+
+async def test_concurrent_finalization_calls_llm_and_delivers_once(sessionmaker, settings_factory):
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200)
+
+    settings = settings_factory(client_webhook_url="https://crm.test/hook")
+    async with sessionmaker() as setup_session:
+        setup_repo = Repo(setup_session)
+        call = await setup_repo.create_call("inbound", "+15551230001", "+15550100000")
+        await setup_repo.add_turn(call.id, "caller", "I need help for my mom")
+        await setup_repo.add_turn(call.id, "assistant", "I can help with that.")
+        call_id = call.id
+
+    llm = FakeLLM([LLMReply(json.dumps(VALID), [])], delay=0.2)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        dispatcher = WebhookDispatcher(sessionmaker, settings, http, sleep=_noop_sleep)
+
+        async def run() -> CallOutcome | None:
+            async with sessionmaker() as session:
+                return await finalize_call(call_id, Repo(session), llm, dispatcher)
+
+        results = await asyncio.gather(run(), run())
+
+    winners = [result for result in results if result is not None]
+    assert len(winners) == 1
+    assert winners[0] == CallOutcome.model_validate(VALID)
+    assert len(llm.calls) == 1
+    assert len(seen) == 1
+
+    async with sessionmaker() as session:
+        repo = Repo(session)
+        stored = await repo.get_call(call_id)
+        assert stored is not None
+        assert stored.outcome_json == VALID
+        assert stored.summary == "Ana needs help"
+        deliveries = await repo.list_deliveries(call_id)
+    assert len(deliveries) == 1
+    assert deliveries[0].status == "sent"
+
+
+async def test_finalize_returns_none_while_finalization_is_claimed(sessionmaker, settings_factory):
+    settings = settings_factory()
+
+    async with sessionmaker() as session:
+        repo = Repo(session)
+        call = await repo.create_call("inbound", "+15551230001", "+15550100000")
+        await repo.add_turn(call.id, "assistant", "Hello")
+        # The claim is an atomic conditional UPDATE: only the first wins.
+        assert await repo.claim_finalization(call.id) is True
+        assert await repo.claim_finalization(call.id) is False
+        call_id = call.id
+
+    llm = FakeLLM([LLMReply(json.dumps(VALID), [])])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200))
+    ) as http:
+        dispatcher = WebhookDispatcher(sessionmaker, settings, http, sleep=_noop_sleep)
+        async with sessionmaker() as session:
+            outcome = await finalize_call(call_id, Repo(session), llm, dispatcher)
+
+    assert outcome is None
+    assert llm.calls == []
+    async with sessionmaker() as session:
+        stored = await Repo(session).get_call(call_id)
+        assert stored is not None
+        assert stored.outcome_json == {"_pending": True}

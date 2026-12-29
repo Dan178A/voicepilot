@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from voicepilot.config import Settings
@@ -101,9 +102,19 @@ class WebhookDispatcher:
             if existing is not None and existing.status == "sent":
                 return existing
             if existing is None:
-                delivery = await repo.create_delivery(
-                    call.id, EVENT_CALL_COMPLETED, url, payload, key
-                )
+                try:
+                    delivery = await repo.create_delivery(
+                        call.id, EVENT_CALL_COMPLETED, url, payload, key
+                    )
+                except IntegrityError:
+                    # Another dispatcher inserted the same idempotency key
+                    # concurrently; roll back and continue with their row.
+                    await repo.session.rollback()
+                    delivery = await repo.get_delivery_by_key(key)
+                    if delivery is None:
+                        raise
+                    if delivery.status == "sent":
+                        return delivery
             else:
                 delivery = existing
 
