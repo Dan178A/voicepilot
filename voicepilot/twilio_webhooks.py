@@ -1,11 +1,16 @@
 """Twilio webhook endpoints: voice TwiML, connect/transfer and status callbacks."""
 
+import logging
+
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 
+from voicepilot.postcall import finalize_call
 from voicepilot.repo import Repo
 from voicepilot.security import validate_twilio_signature
 from voicepilot.timeutil import utcnow
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/webhooks/twilio", tags=["twilio"])
 
@@ -111,15 +116,27 @@ async def status(request: Request) -> Response:
         return Response(status_code=403)
     mapped = STATUS_MAP.get(params.get("CallStatus", ""))
     sid = params.get("CallSid")
-    if mapped is not None and sid:
-        async with request.app.state.sessionmaker() as session:
-            repo = Repo(session)
-            call = await repo.get_call_by_sid(sid)
-            if call is not None and call.status != mapped:
-                ended_at = (
-                    utcnow()
-                    if mapped in FINAL_STATUSES and call.ended_at is None
-                    else call.ended_at
+    if mapped is None or not sid:
+        return Response(status_code=204)
+    is_final = mapped in FINAL_STATUSES
+    async with request.app.state.sessionmaker() as session:
+        repo = Repo(session)
+        call = await repo.get_call_by_sid(sid)
+        if call is None:
+            return Response(status_code=204)
+        if call.status == "transferred" and is_final:
+            # Ruling (Task 3): a transferred call keeps its terminal "transferred"
+            # status; we only fill ended_at when missing and still finalize below.
+            if call.ended_at is None:
+                await repo.update_call_status(call.id, "transferred", ended_at=utcnow())
+        elif call.status != mapped:
+            ended_at = utcnow() if is_final and call.ended_at is None else call.ended_at
+            await repo.update_call_status(call.id, mapped, ended_at=ended_at)
+        if is_final and call.outcome_json is None:
+            try:
+                await finalize_call(
+                    call.id, repo, request.app.state.llm, request.app.state.dispatcher
                 )
-                await repo.update_call_status(call.id, mapped, ended_at=ended_at)
+            except Exception:
+                log.warning("finalize_call failed for call %s", call.id, exc_info=True)
     return Response(status_code=204)

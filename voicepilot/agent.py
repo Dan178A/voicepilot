@@ -83,6 +83,33 @@ class AgentSession:
                 lines.append("Form answers: none yet.")
         return "\n".join(lines)
 
+    def drop_dangling_tool_calls(self) -> None:
+        """Remove a trailing assistant ``tool_calls`` message that lacks tool results.
+
+        Cancelling ``respond()`` mid tool loop can leave the history ending with an
+        assistant message whose ``tool_calls`` are missing matching ``tool``
+        messages (or with orphan ``tool`` messages). Sending that history to the
+        chat-completions API is rejected, so the incomplete tail is discarded.
+        """
+        end = len(self.messages) - 1
+        while end >= 0 and self.messages[end].get("role") == "tool":
+            end -= 1
+        trailing_start = end + 1
+        if end < 0:
+            self.messages.clear()
+            return
+        message = self.messages[end]
+        if message.get("role") != "assistant" or not message.get("tool_calls"):
+            # Orphan tool results with no preceding assistant tool_calls message.
+            del self.messages[trailing_start:]
+            return
+        required = {call.get("id") for call in message["tool_calls"]}
+        trailing = self.messages[trailing_start:]
+        present = {item.get("tool_call_id") for item in trailing}
+        if required == present and len(trailing) == len(required):
+            return
+        del self.messages[end:]
+
     async def respond(self, user_text: str) -> str:
         self.messages.append({"role": "user", "content": user_text})
         for _ in range(MAX_TOOL_ROUNDS):

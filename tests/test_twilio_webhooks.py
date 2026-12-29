@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -8,6 +9,7 @@ from twilio.request_validator import RequestValidator
 
 from voicepilot.config import Settings
 from voicepilot.db import init_db, make_engine, make_sessionmaker
+from voicepilot.llm import FakeLLM, LLMReply
 from voicepilot.main import create_app
 from voicepilot.repo import Repo
 from voicepilot.timeutil import utcnow
@@ -223,3 +225,99 @@ def test_status_unknown_sid_is_no_content(settings_factory):
         response = post_form(client, STATUS_PATH, {"CallSid": "CA999", "CallStatus": "completed"})
     assert response.status_code == 204
     assert response.content == b""
+
+
+def test_status_completed_triggers_finalize_once(settings_factory):
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200)
+
+    settings = settings_factory(client_webhook_url="https://crm.test/hook")
+    app = create_app(settings, http_transport=httpx.MockTransport(handler))
+    outcome_json = json.dumps(
+        {
+            "intent": "new_lead",
+            "summary": "Caller needs help",
+            "outcome": "qualified",
+            "urgency": "high",
+            "needs_followup": True,
+            "key_points": [],
+            "red_flags": [],
+        }
+    )
+    with TestClient(app) as client:
+        voice = post_form(client, VOICE_PATH, INBOUND_PARAMS)
+        assert voice.status_code == 200
+
+        async def add_turns(repo: Repo) -> str:
+            call = await repo.get_call_by_sid("CA100")
+            assert call is not None
+            await repo.add_turn(call.id, "caller", "I need help for my mom")
+            await repo.add_turn(call.id, "assistant", "I can help with that.")
+            return call.id
+
+        call_id = _with_repo(settings, add_turns)
+        llm = FakeLLM([LLMReply(outcome_json, [])])
+        app.state.llm = llm
+
+        first = post_form(client, STATUS_PATH, {"CallSid": "CA100", "CallStatus": "completed"})
+        assert first.status_code == 204
+        second = post_form(client, STATUS_PATH, {"CallSid": "CA100", "CallStatus": "completed"})
+        assert second.status_code == 204
+
+    call = _with_repo(settings, lambda repo: repo.get_call(call_id))
+    assert call is not None
+    assert call.status == "completed"
+    assert call.ended_at is not None
+    assert call.outcome_json is not None
+    assert call.outcome_json["outcome"] == "qualified"
+    assert call.summary == "Caller needs help"
+    deliveries = _with_repo(settings, lambda repo: repo.list_deliveries(call_id))
+    assert len(deliveries) == 1
+    assert deliveries[0].status == "sent"
+    assert len(llm.calls) == 1
+    assert len(seen) == 1
+    assert seen[0].headers["X-VoicePilot-Event"] == "call.completed"
+
+
+def test_status_does_not_overwrite_transferred(settings_factory):
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200)
+
+    settings = settings_factory(client_webhook_url="https://crm.test/hook")
+    app = create_app(settings, http_transport=httpx.MockTransport(handler))
+    with TestClient(app) as client:
+        voice = post_form(client, VOICE_PATH, INBOUND_PARAMS)
+        assert voice.status_code == 200
+
+        async def mark_transferred(repo: Repo) -> str:
+            call = await repo.get_call_by_sid("CA100")
+            assert call is not None
+            await repo.add_turn(call.id, "caller", "I want a person")
+            await repo.set_transfer_requested(call.id, "caller asked for a human")
+            await repo.update_call_status(call.id, "transferred")
+            return call.id
+
+        call_id = _with_repo(settings, mark_transferred)
+
+        for call_status in ("completed", "failed"):
+            response = post_form(
+                client, STATUS_PATH, {"CallSid": "CA100", "CallStatus": call_status}
+            )
+            assert response.status_code == 204
+
+    call = _with_repo(settings, lambda repo: repo.get_call(call_id))
+    assert call is not None
+    assert call.status == "transferred"
+    assert call.ended_at is not None
+    assert call.outcome_json is not None
+    # transfer_requested drives the fallback outcome, not the status string.
+    assert call.outcome_json["outcome"] == "transferred"
+    deliveries = _with_repo(settings, lambda repo: repo.list_deliveries(call_id))
+    assert len(deliveries) == 1
+    assert len(seen) == 1

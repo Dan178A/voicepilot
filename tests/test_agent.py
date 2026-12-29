@@ -301,6 +301,59 @@ async def test_respond_executes_multiple_tool_calls_in_one_reply(repo, settings_
     assert await repo.get_form_answers(session.call.id, form.form_id) == {"full_name": "Ana"}
 
 
+async def test_drop_dangling_tool_calls_sanitizes_history(repo, settings_factory):
+    session = await make_session(repo, settings_factory(), FakeLLM())
+    tool_call = {"id": "c1", "type": "function", "function": {"name": "x", "arguments": "{}"}}
+
+    # Incomplete tool results after an assistant tool_calls message are dropped.
+    session.messages = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [tool_call, {**tool_call, "id": "c2"}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+    ]
+    session.drop_dangling_tool_calls()
+    assert session.messages == [{"role": "user", "content": "hi"}]
+
+    # A trailing assistant tool_calls message with no results at all is dropped.
+    session.messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "", "tool_calls": [tool_call]},
+    ]
+    session.drop_dangling_tool_calls()
+    assert session.messages == [{"role": "user", "content": "hi"}]
+
+    # Orphan trailing tool messages without a preceding tool_calls message are dropped.
+    session.messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+    ]
+    session.drop_dangling_tool_calls()
+    assert session.messages == [{"role": "user", "content": "hi"}]
+
+    # Complete tool results are kept untouched.
+    complete = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "", "tool_calls": [tool_call]},
+        {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+    ]
+    session.messages = list(complete)
+    session.drop_dangling_tool_calls()
+    assert session.messages == complete
+
+    # Regular history is untouched.
+    regular = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    session.messages = list(regular)
+    session.drop_dangling_tool_calls()
+    assert session.messages == regular
+
+
 async def test_system_prompt_without_form_and_with_collected_lead(repo, settings_factory):
     settings = settings_factory()
     session = await make_session(repo, settings, FakeLLM())
