@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from contextlib import suppress
 
@@ -92,6 +93,23 @@ async def relay_ws(websocket: WebSocket, call_id: str) -> None:
                 if prompt_generation != generation:
                     return
                 await send_text(reply)
+                # A transfer requested by a tool is only acted upon after the
+                # caller has heard the reply: reload the call from the database
+                # and end the ConversationRelay session so Twilio invokes the
+                # <Connect action> (/webhooks/twilio/connect/{call_id}) -> <Dial>.
+                async with sessionmaker() as fresh_session:
+                    fresh_call = await Repo(fresh_session).get_call(call.id)
+                if fresh_call is None or not fresh_call.transfer_requested:
+                    return
+                if prompt_generation != generation:
+                    return
+                await websocket.send_json(
+                    {
+                        "type": "end",
+                        "handoffData": json.dumps({"reason": fresh_call.handoff_reason or ""}),
+                    }
+                )
+                await websocket.close(code=1000)
 
             try:
                 while True:
@@ -99,12 +117,18 @@ async def relay_ws(websocket: WebSocket, call_id: str) -> None:
                         msg = await websocket.receive_json()
                     except WebSocketDisconnect:
                         break
+                    except ValueError:
+                        # Malformed/non-JSON frames (e.g. stray text) are ignored.
+                        continue
                     if not isinstance(msg, dict):
                         continue
                     mtype = msg.get("type")
                     if mtype == "setup":
                         await send_text(GREETING)
                     elif mtype == "prompt":
+                        # Partial transcripts (``last`` false) are not actionable.
+                        if not msg.get("last", True):
+                            continue
                         text = str(msg.get("voicePrompt", "")).strip()
                         if not text:
                             continue
@@ -140,6 +164,11 @@ async def relay_ws(websocket: WebSocket, call_id: str) -> None:
                     await end_repo.update_call_status(
                         call.id, "completed", ended_at=fresh.ended_at or utcnow()
                     )
-                await finalize_call(call.id, end_repo, app.state.llm, app.state.dispatcher)
+        # Close the websocket BEFORE finalize_call: Twilio requests
+        # /webhooks/twilio/connect/{call_id} (<Dial>) as soon as the relay closes,
+        # so slow LLM/webhook work must not delay the socket close.
         with suppress(Exception):
             await websocket.close()
+        with suppress(Exception):
+            async with sessionmaker() as end_session:
+                await finalize_call(call.id, Repo(end_session), app.state.llm, app.state.dispatcher)

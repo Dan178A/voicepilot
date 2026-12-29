@@ -16,6 +16,7 @@ router = APIRouter(prefix="/webhooks/twilio", tags=["twilio"])
 
 XML_MEDIA_TYPE = "application/xml"
 FINAL_STATUSES = frozenset({"completed", "failed"})
+TERMINAL_STATUSES = FINAL_STATUSES | {"transferred"}
 STATUS_MAP: dict[str, str] = {
     "queued": "queued",
     "ringing": "queued",
@@ -72,13 +73,17 @@ async def voice(request: Request, followup_id: int | None = None) -> Response:
     params = await _form_params(request)
     if not _verify(request, params):
         return Response(status_code=403)
+    from_number = params.get("From", "").strip()
+    to_number = params.get("To", "").strip()
+    if not from_number or not to_number:
+        raise HTTPException(status_code=400, detail="missing From/To")
     s = request.app.state.settings
     async with request.app.state.sessionmaker() as session:
         repo = Repo(session)
         call = await repo.create_call(
             direction="outbound" if followup_id else "inbound",
-            from_number=params["From"],
-            to_number=params["To"],
+            from_number=from_number,
+            to_number=to_number,
             twilio_call_sid=params.get("CallSid"),
         )
         call_id = call.id
@@ -103,7 +108,9 @@ async def connect(call_id: str, request: Request) -> Response:
         if call is None:
             raise HTTPException(status_code=404, detail="call not found")
         if call.transfer_requested:
-            await repo.update_call_status(call_id, "transferred")
+            await repo.update_call_status(
+                call_id, "transferred", ended_at=call.ended_at or utcnow()
+            )
             return _xml(build_transfer_twiml(s.human_transfer_number))
         await repo.update_call_status(call_id, "completed", ended_at=call.ended_at or utcnow())
     return _xml(build_hangup_twiml())
@@ -124,12 +131,14 @@ async def status(request: Request) -> Response:
         call = await repo.get_call_by_sid(sid)
         if call is None:
             return Response(status_code=204)
-        if call.status == "transferred" and is_final:
-            # Ruling (Task 3): a transferred call keeps its terminal "transferred"
-            # status; we only fill ended_at when missing and still finalize below.
-            if call.ended_at is None:
+        if call.status in TERMINAL_STATUSES:
+            # Monotonic: terminal statuses (completed, failed, transferred) are
+            # never overwritten. A transferred call still records its end time
+            # on a final callback and finalizes below when outcome is missing.
+            if call.status == "transferred" and is_final and call.ended_at is None:
                 await repo.update_call_status(call.id, "transferred", ended_at=utcnow())
-        elif call.status != mapped:
+        elif not (call.status == "in_progress" and mapped == "queued") and call.status != mapped:
+            # Monotonic: never downgrade in_progress back to queued.
             ended_at = utcnow() if is_final and call.ended_at is None else call.ended_at
             await repo.update_call_status(call.id, mapped, ended_at=ended_at)
         if is_final and call.outcome_json is None:

@@ -92,6 +92,25 @@ async def test_opt_out_is_idempotent(repo):
     assert await repo.is_opted_out("+15550000000") is False
 
 
+async def test_phone_normalization_in_opt_outs_and_lead_lookup(repo):
+    await repo.add_opt_out("+13055550123", "asked to stop")
+    assert await repo.is_opted_out("(305) 555-0123") is True
+    assert await repo.is_opted_out("3055550123") is True
+    assert await repo.is_opted_out("+13055550124") is False
+
+    call = await repo.create_call("inbound", "+13055550123", "+15550100000")
+    lead = await repo.upsert_lead(call.id, {"full_name": "Ana", "phone": "(305) 555-0123"})
+    assert lead.phone == "+13055550123"
+    found = await repo.find_lead_by_phone("3055550123")
+    assert found is not None and found.id == lead.id
+    assert await repo.find_lead_by_phone("(305) 555-0199") is None
+
+    # Invalid numbers fall back to the raw stripped string.
+    await repo.add_opt_out("  abc  ", "weird")
+    assert await repo.is_opted_out(" abc ") is True
+    assert await repo.find_lead_by_phone("abc") is None
+
+
 async def test_delivery_lookup_by_key(repo):
     call = await repo.create_call("inbound", "+15551230001", "+15550100000")
     d = await repo.create_delivery(

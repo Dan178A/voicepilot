@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import suppress
 from typing import Any
 
 from voicepilot.config import Settings
@@ -111,6 +112,13 @@ class AgentSession:
         del self.messages[end:]
 
     async def respond(self, user_text: str) -> str:
+        # Defensive: if an earlier tool failure left the shared session needing
+        # rollback (SQLAlchemy reports it as inactive), clear it before touching
+        # the database. A healthy session is left alone (a rollback there would
+        # expire already-loaded objects for no reason).
+        with suppress(Exception):
+            if not self.repo.session.is_active:
+                await self.repo.rollback()
         self.messages.append({"role": "user", "content": user_text})
         for _ in range(MAX_TOOL_ROUNDS):
             reply = await self.llm.complete(

@@ -206,11 +206,11 @@ async def test_place_within_window_calls_twilio_and_marks_placed(
     )
     assert sent["status_callback_url"] == (f"{settings.public_base_url}/webhooks/twilio/status")
 
-    # Placing again increments attempts and calls Twilio again.
+    # Placing again is a no-op: a placed follow-up is never re-dialed.
     again = await service.place(fu.id)
     assert again.status == "placed"
-    assert again.attempts == 2
-    assert len(fake.calls) == 2
+    assert again.attempts == 1
+    assert len(fake.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -294,6 +294,53 @@ async def test_place_outside_window_reschedules_and_opted_out_skips(
     assert skipped3.attempts == 0
     assert skipped3.due_at == in_window
     assert fake.calls == []
+
+
+async def test_schedule_normalizes_phone_to_e164(repo, settings_factory):
+    service = FollowupService(repo, settings_factory(), FakeTwilioClient())
+    call = await repo.create_call("inbound", PHONE, "+15550100000")
+    due = datetime(2026, 1, 14, 15, 0, tzinfo=UTC)  # 10:00 EST
+    fu = await service.schedule(call.id, "(305) 555-0123", "callback", due_at=due)
+    assert fu is not None
+    assert fu.phone == "+13055550123"
+    assert await service.schedule(call.id, "abc", "bad", due_at=due) is None
+    assert await service.schedule(call.id, "", "empty", due_at=due) is None
+    assert await service.schedule(call.id, "123", "short", due_at=due) is None
+
+
+async def test_opt_out_stored_as_e164_blocks_formatted_number(repo, settings_factory):
+    service = FollowupService(repo, settings_factory(), FakeTwilioClient())
+    call = await repo.create_call("inbound", PHONE, "+15550100000")
+    due = datetime(2026, 1, 14, 15, 0, tzinfo=UTC)
+    await repo.add_opt_out("+13055550123", "asked to stop")
+    assert await service.schedule(call.id, "(305) 555-0123", "callback", due_at=due) is None
+    assert await service.schedule(call.id, "3055550123", "callback", due_at=due) is None
+    rows = (await repo.session.execute(select(FollowUp))).scalars().all()
+    assert rows == []
+
+
+async def test_place_normalizes_phone_before_dialing_and_skips_invalid(
+    repo, settings_factory, monkeypatch
+):
+    settings = settings_factory()
+    fake = FakeTwilioClient()
+    service = FollowupService(repo, settings, fake)
+    call = await repo.create_call("inbound", PHONE, "+15550100000")
+    due = datetime(2026, 1, 14, 15, 0, tzinfo=UTC)  # 10:00 EST
+    now = datetime(2026, 1, 14, 15, 0, tzinfo=UTC)
+    monkeypatch.setattr("voicepilot.followups.utcnow", lambda: now)
+
+    formatted = await repo.create_followup(call.id, "(305) 555-0123", "callback", due, NY)
+    placed = await service.place(formatted.id)
+    assert placed.status == "placed"
+    assert placed.attempts == 1
+    assert fake.calls[0]["to"] == "+13055550123"
+
+    invalid = await repo.create_followup(call.id, "not-a-phone", "callback", due, NY)
+    skipped = await service.place(invalid.id)
+    assert skipped.status == "skipped"
+    assert skipped.attempts == 0
+    assert len(fake.calls) == 1
 
 
 async def test_place_unknown_followup_raises_lookup_error(repo, settings_factory):

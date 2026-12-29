@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Literal
@@ -14,6 +15,7 @@ from voicepilot.config import Settings
 from voicepilot.followups import FollowupService
 from voicepilot.forms import FormDefinition
 from voicepilot.models import Alert, Lead
+from voicepilot.phone import normalize_phone
 from voicepilot.repo import Repo
 from voicepilot.timeutil import ensure_utc, utcnow
 
@@ -274,7 +276,10 @@ def _format_validation_error(exc: ValidationError) -> str:
 async def _dispatch(name: str, arguments: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     if name == "lookup_caller":
         args = LookupArgs.model_validate(arguments)
-        lead = await ctx.repo.find_lead_by_phone(args.phone)
+        phone = normalize_phone(args.phone)
+        if phone is None:
+            return {"ok": False, "error": "invalid phone"}
+        lead = await ctx.repo.find_lead_by_phone(phone)
         if lead is None:
             return {"found": False}
         return {
@@ -289,6 +294,11 @@ async def _dispatch(name: str, arguments: dict[str, Any], ctx: ToolContext) -> d
         # Only fields the LLM actually supplied: unset defaults must not overwrite
         # urgency/consent captured in earlier calls.
         provided = args.model_dump(exclude_none=True, exclude_unset=True)
+        if args.phone is not None:
+            normalized_phone = normalize_phone(args.phone)
+            if normalized_phone is None:
+                return {"ok": False, "error": "invalid phone"}
+            provided["phone"] = normalized_phone
         merged: dict[str, Any] = {}
         existing = await ctx.repo.get_lead(ctx.call_id)
         if existing is not None:
@@ -322,11 +332,14 @@ async def _dispatch(name: str, arguments: dict[str, Any], ctx: ToolContext) -> d
 
     if name == "schedule_followup":
         args = FollowupArgs.model_validate(arguments)
+        phone = normalize_phone(args.phone)
+        if phone is None:
+            return {"ok": False, "error": "invalid phone"}
         if ctx.followup_service is None:
             return {"ok": False, "error": "followups unavailable"}
         due_at = utcnow() + timedelta(hours=args.due_in_hours)
         followup = await ctx.followup_service.schedule(
-            ctx.call_id, args.phone, args.reason, due_at=due_at
+            ctx.call_id, phone, args.reason, due_at=due_at
         )
         if followup is None:
             return {"ok": True, "scheduled": False, "reason": "opted_out"}
@@ -361,6 +374,16 @@ async def execute_tool(name: str, arguments: dict[str, Any], ctx: ToolContext) -
         result = await _dispatch(name, arguments, ctx)
     except ValidationError as exc:
         result = {"ok": False, "error": f"invalid arguments: {_format_validation_error(exc)}"}
+        with suppress(Exception):
+            if not ctx.repo.session.is_active:
+                await ctx.repo.rollback()
     except Exception as exc:  # tool failures are reported to the LLM as JSON, never raised
         result = {"ok": False, "error": f"tool failed: {exc}"}
+        # A failed flush/commit leaves the shared session in "pending rollback"
+        # (SQLAlchemy ``is_active`` is False); clear it so later
+        # system_prompt()/respond() calls keep working. Guarded so a healthy
+        # session is never rolled back (rollback expires loaded objects).
+        with suppress(Exception):
+            if not ctx.repo.session.is_active:
+                await ctx.repo.rollback()
     return json.dumps(result)

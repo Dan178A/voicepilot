@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from twilio.request_validator import RequestValidator
 
@@ -105,6 +106,25 @@ def test_missing_auth_token_fails_closed(settings_factory):
     assert _with_repo(settings, lambda repo: repo.list_calls()) == []
 
 
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"CallSid": "CA-MISSING-1", "To": "+15550100000"},
+        {"CallSid": "CA-MISSING-2", "From": "+15551230001"},
+        {"CallSid": "CA-MISSING-3", "From": "", "To": "+15550100000"},
+        {"CallSid": "CA-MISSING-4", "From": "+15551230001", "To": "   "},
+    ],
+)
+def test_voice_missing_from_or_to_returns_400_without_creating_call(settings_factory, params):
+    settings = settings_factory()
+    app = create_app(settings)
+    with TestClient(app) as client:
+        response = post_form(client, VOICE_PATH, params)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "missing From/To"}
+    assert _with_repo(settings, lambda repo: repo.list_calls()) == []
+
+
 def test_voice_with_followup_marks_followup_placed(settings_factory):
     settings = settings_factory()
     app = create_app(settings)
@@ -152,6 +172,7 @@ def test_connect_transfers_to_human_when_requested(settings_factory):
     call = _with_repo(settings, lambda repo: repo.get_call(call_id))
     assert call is not None
     assert call.status == "transferred"
+    assert call.ended_at is not None
 
 
 def test_connect_hangs_up_and_completes(settings_factory):
@@ -216,6 +237,46 @@ def test_status_callback_updates_by_sid_idempotently(settings_factory):
         assert again is not None
         assert again.status == "completed"
         assert again.ended_at == ended_at
+
+
+def test_status_never_downgrades_terminal_or_in_progress_status(settings_factory):
+    settings = settings_factory()
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert post_form(client, VOICE_PATH, INBOUND_PARAMS).status_code == 200
+
+        def send(call_status: str) -> int:
+            return post_form(
+                client, STATUS_PATH, {"CallSid": "CA100", "CallStatus": call_status}
+            ).status_code
+
+        assert send("in-progress") == 204
+        call = _with_repo(settings, lambda repo: repo.get_call_by_sid("CA100"))
+        assert call is not None
+        assert call.status == "in_progress"
+
+        # queued/ringing after in-progress must not downgrade the status.
+        assert send("queued") == 204
+        assert send("ringing") == 204
+        call = _with_repo(settings, lambda repo: repo.get_call_by_sid("CA100"))
+        assert call is not None
+        assert call.status == "in_progress"
+
+        # completed is terminal: in-progress/queued after it keep it completed.
+        assert send("completed") == 204
+        call = _with_repo(settings, lambda repo: repo.get_call_by_sid("CA100"))
+        assert call is not None
+        assert call.status == "completed"
+        ended_at = call.ended_at
+        assert ended_at is not None
+
+        assert send("in-progress") == 204
+        assert send("queued") == 204
+        assert send("ringing") == 204
+        call = _with_repo(settings, lambda repo: repo.get_call_by_sid("CA100"))
+        assert call is not None
+        assert call.status == "completed"
+        assert call.ended_at == ended_at
 
 
 def test_status_unknown_sid_is_no_content(settings_factory):

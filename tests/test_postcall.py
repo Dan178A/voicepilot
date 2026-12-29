@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
+import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -296,6 +297,76 @@ async def test_concurrent_finalization_calls_llm_and_delivers_once(sessionmaker,
         deliveries = await repo.list_deliveries(call_id)
     assert len(deliveries) == 1
     assert deliveries[0].status == "sent"
+
+
+class _FailOnceSetOutcomeRepo(Repo):
+    """Simulates a failure (e.g. DB hiccup) after the finalization claim is won."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        super().__init__(session)
+        self.fail_next = True
+
+    async def set_outcome(self, call_id: str, summary: str, outcome: dict[str, Any]) -> Any:
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("db hiccup")
+        return await super().set_outcome(call_id, summary, outcome)
+
+
+async def test_finalize_releases_claim_when_finalization_fails(sessionmaker, settings_factory):
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200)
+
+    settings = settings_factory(client_webhook_url="https://crm.test/hook")
+    async with sessionmaker() as session:
+        repo = Repo(session)
+        call = await repo.create_call("inbound", "+15551230001", "+15550100000")
+        await repo.add_turn(call.id, "caller", "I need help for my mom")
+        await repo.add_turn(call.id, "assistant", "I can help with that.")
+        call_id = call.id
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        async with sessionmaker() as session:
+            failing_repo = _FailOnceSetOutcomeRepo(session)
+            dispatcher = WebhookDispatcher(failing_repo, settings, http, sleep=_noop_sleep)
+            with pytest.raises(RuntimeError, match="db hiccup"):
+                await finalize_call(
+                    call_id,
+                    failing_repo,
+                    FakeLLM([LLMReply(json.dumps(VALID), [])]),
+                    dispatcher,
+                )
+
+    # The pending claim was released: outcome_json is NULL again and nothing
+    # was delivered.
+    async with sessionmaker() as session:
+        stored = await Repo(session).get_call(call_id)
+        assert stored is not None
+        assert stored.outcome_json is None
+        assert await Repo(session).list_deliveries(call_id) == []
+    assert seen == []
+
+    # A later finalization succeeds normally.
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        async with sessionmaker() as session:
+            repo = Repo(session)
+            dispatcher = WebhookDispatcher(repo, settings, http, sleep=_noop_sleep)
+            outcome = await finalize_call(
+                call_id, repo, FakeLLM([LLMReply(json.dumps(VALID), [])]), dispatcher
+            )
+
+    assert outcome == CallOutcome.model_validate(VALID)
+    async with sessionmaker() as session:
+        stored = await Repo(session).get_call(call_id)
+        assert stored is not None
+        assert stored.outcome_json == VALID
+        deliveries = await Repo(session).list_deliveries(call_id)
+    assert len(deliveries) == 1
+    assert deliveries[0].status == "sent"
+    assert len(seen) == 1
 
 
 async def test_finalize_returns_none_while_finalization_is_claimed(sessionmaker, settings_factory):

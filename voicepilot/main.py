@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -57,7 +58,7 @@ def create_app(
     app.include_router(dashboard.router)
 
     @app.get("/health")
-    async def health(request: Request) -> dict[str, Any]:
+    async def health(request: Request) -> JSONResponse:
         db_ok = True
         try:
             async with request.app.state.engine.connect() as conn:
@@ -65,7 +66,7 @@ def create_app(
         except Exception:
             db_ok = False
         s = request.app.state.settings
-        return {
+        body: dict[str, Any] = {
             "status": "ok" if db_ok else "degraded",
             "service": s.app_name,
             "components": {
@@ -74,6 +75,7 @@ def create_app(
                 "twilio_signature_validation": s.twilio_validate_signature,
             },
         }
+        return JSONResponse(status_code=200 if db_ok else 503, content=body)
 
     return app
 

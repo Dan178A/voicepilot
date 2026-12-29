@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -99,26 +100,36 @@ async def finalize_call(
     if not await repo.claim_finalization(call_id):
         return None
 
-    turns = await repo.list_turns(call_id)
-    if not turns:
-        outcome = CallOutcome(
-            intent="other",
-            summary=EMPTY_CALL_SUMMARY,
-            outcome="unknown",
-            urgency="none",
-            needs_followup=False,
-        )
-    else:
-        transcript = "\n".join(f"{turn.role}: {turn.text}" for turn in turns)
-        try:
-            reply = await llm.complete(
-                SUMMARY_SYSTEM, [{"role": "user", "content": transcript}], []
+    try:
+        turns = await repo.list_turns(call_id)
+        if not turns:
+            outcome = CallOutcome(
+                intent="other",
+                summary=EMPTY_CALL_SUMMARY,
+                outcome="unknown",
+                urgency="none",
+                needs_followup=False,
             )
-        except Exception:
-            outcome = fallback_outcome(turns, call)
         else:
-            outcome = parse_outcome(reply.text or "") or fallback_outcome(turns, call)
+            transcript = "\n".join(f"{turn.role}: {turn.text}" for turn in turns)
+            try:
+                reply = await llm.complete(
+                    SUMMARY_SYSTEM, [{"role": "user", "content": transcript}], []
+                )
+            except Exception:
+                outcome = fallback_outcome(turns, call)
+            else:
+                outcome = parse_outcome(reply.text or "") or fallback_outcome(turns, call)
 
-    updated = await repo.set_outcome(call_id, outcome.summary, outcome.model_dump())
-    await dispatcher.deliver_call_completed(updated if updated is not None else call)
-    return outcome
+        updated = await repo.set_outcome(call_id, outcome.summary, outcome.model_dump())
+        await dispatcher.deliver_call_completed(updated if updated is not None else call)
+        return outcome
+    except Exception:
+        # Do not leave the call stuck on the pending marker: release the claim
+        # (only if the outcome was not persisted) so a later finalize can retry.
+        with suppress(Exception):
+            if not repo.session.is_active:
+                await repo.rollback()
+        with suppress(Exception):
+            await repo.release_finalization(call_id)
+        raise

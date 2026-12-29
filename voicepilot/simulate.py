@@ -26,7 +26,7 @@ from voicepilot.forms import SAMPLE_FORM_PATH, load_form
 from voicepilot.llm import FakeLLM, LLMReply, ToolCall
 from voicepilot.postcall import finalize_call
 from voicepilot.repo import Repo
-from voicepilot.timeutil import ensure_utc
+from voicepilot.timeutil import ensure_utc, utcnow
 from voicepilot.tools import ToolContext
 from voicepilot.twilio_client import FakeTwilioClient
 from voicepilot.webhooks import WebhookDispatcher
@@ -467,6 +467,9 @@ async def run_scenario(scenario: str, db_url: str | None = None) -> dict[str, An
             lead = await repo.get_lead(call.id)
             lead_dict = lead_to_dict(lead) if lead is not None else None
             print(f"Lead: {json.dumps(lead_dict)}")
+
+            # Mark the call finished (as the relay/status paths do) before finalizing.
+            await repo.update_call_status(call.id, "completed", ended_at=utcnow())
 
             # The conversation LLM is spent; the summary step gets its own scripted reply.
             summary_llm = FakeLLM([LLMReply(json.dumps(script["summary_outcome"]), [])])

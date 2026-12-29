@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from voicepilot.config import Settings
 from voicepilot.models import FollowUp
+from voicepilot.phone import normalize_phone
 from voicepilot.repo import Repo
 from voicepilot.timeutil import ensure_utc, utcnow
 from voicepilot.twilio_client import TwilioClient
@@ -82,13 +83,16 @@ class FollowupService:
         tz: str | None = None,
     ) -> FollowUp | None:
         """Create a scheduled follow-up, or return ``None`` if the phone opted out."""
+        normalized = normalize_phone(phone)
+        if normalized is None:
+            return None
         due = ensure_utc(due_at) if due_at is not None else utcnow() + DEFAULT_FOLLOWUP_DELAY
         zone = tz or self.settings.default_timezone
         async with self._repo() as repo:
-            if await repo.is_opted_out(phone):
+            if await repo.is_opted_out(normalized):
                 return None
             due = next_calling_window(due, zone)
-            return await repo.create_followup(call_id, phone, reason, due, zone)
+            return await repo.create_followup(call_id, normalized, reason, due, zone)
 
     async def place(self, followup_id: int) -> FollowUp:
         """Place a due follow-up now, or defer it to the next calling window."""
@@ -96,8 +100,17 @@ class FollowupService:
             followup = await repo.get_followup(followup_id)
             if followup is None:
                 raise LookupError(f"followup not found: {followup_id}")
+            if followup.status != "scheduled":
+                # Already placed/skipped: placing is not a re-dial.
+                return followup
 
-            if await repo.is_opted_out(followup.phone):
+            phone = normalize_phone(followup.phone)
+            if phone is None:
+                skipped = await repo.update_followup(followup_id, status="skipped")
+                assert skipped is not None
+                return skipped
+
+            if await repo.is_opted_out(phone):
                 skipped = await repo.update_followup(followup_id, status="skipped")
                 assert skipped is not None
                 return skipped
@@ -116,7 +129,7 @@ class FollowupService:
 
             base = self.settings.public_base_url
             await self.twilio_client.start_call(
-                to=followup.phone,
+                to=phone,
                 from_=self.settings.twilio_from_number,
                 answer_url=f"{base}/webhooks/twilio/voice?followup_id={followup.id}",
                 status_callback_url=f"{base}/webhooks/twilio/status",

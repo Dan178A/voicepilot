@@ -78,6 +78,8 @@ async def test_every_scenario_runs_offline_and_persists_call(name, tmp_path):
             repo = Repo(session)
             call = await repo.get_call(result["call_id"])
             assert call is not None
+            assert call.status == "completed"
+            assert call.ended_at is not None
             assert call.outcome_json == result["outcome"]
             assert call.summary == result["outcome"]["summary"]
             turns = await repo.list_turns(call.id)

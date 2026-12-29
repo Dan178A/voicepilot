@@ -441,6 +441,61 @@ async def test_schedule_followup_for_opted_out_number(repo, call, settings_facto
     assert list(rows.scalars().all()) == []
 
 
+async def test_schedule_followup_invalid_phone_returns_error_without_row(
+    repo, call, settings_factory
+):
+    settings = settings_factory()
+    service = FollowupService(repo, settings, FakeTwilioClient())
+    ctx = make_ctx(repo, settings, call.id, followup_service=service)
+    raw = await execute_tool("schedule_followup", {"phone": "abc", "reason": "later"}, ctx)
+    assert parse(raw) == {"ok": False, "error": "invalid phone"}
+    rows = (await repo.session.execute(select(FollowUp))).scalars().all()
+    assert list(rows) == []
+
+
+async def test_schedule_followup_normalizes_phone_to_e164(repo, call, settings_factory):
+    settings = settings_factory()
+    service = FollowupService(repo, settings, FakeTwilioClient())
+    ctx = make_ctx(repo, settings, call.id, followup_service=service)
+    raw = await execute_tool(
+        "schedule_followup", {"phone": "(305) 555-0123", "reason": "callback"}, ctx
+    )
+    result = parse(raw)
+    assert result["ok"] is True
+    assert result["scheduled"] is True
+    followup = await repo.get_followup(result["followup_id"])
+    assert followup is not None
+    assert followup.phone == "+13055550123"
+
+
+async def test_lookup_caller_normalizes_phone_and_rejects_invalid(repo, call, settings_factory):
+    other = await repo.create_call("inbound", "+13055550123", "+15550100000")
+    await repo.upsert_lead(other.id, {"full_name": "Ana", "phone": "+13055550123"})
+    ctx = make_ctx(repo, settings_factory(), call.id)
+    found = parse(await execute_tool("lookup_caller", {"phone": "(305) 555-0123"}, ctx))
+    assert found["found"] is True
+    assert found["full_name"] == "Ana"
+    assert parse(await execute_tool("lookup_caller", {"phone": "abc"}, ctx)) == {
+        "ok": False,
+        "error": "invalid phone",
+    }
+
+
+async def test_qualify_lead_normalizes_phone_and_rejects_invalid(repo, call, settings_factory):
+    ctx = make_ctx(repo, settings_factory(), call.id)
+    invalid = parse(await execute_tool("qualify_lead", {"full_name": "Ana", "phone": "abc"}, ctx))
+    assert invalid == {"ok": False, "error": "invalid phone"}
+    assert await repo.get_lead(call.id) is None
+
+    ok = parse(
+        await execute_tool("qualify_lead", {"full_name": "Ana", "phone": "(305) 555-0123"}, ctx)
+    )
+    assert ok["ok"] is True
+    lead = await repo.get_lead(call.id)
+    assert lead is not None
+    assert lead.phone == "+13055550123"
+
+
 async def test_schedule_followup_without_service_returns_error(repo, call, settings_factory):
     ctx = make_ctx(repo, settings_factory(), call.id)
     raw = await execute_tool("schedule_followup", {"phone": CALLER_PHONE, "reason": "later"}, ctx)

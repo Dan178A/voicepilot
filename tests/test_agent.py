@@ -19,6 +19,7 @@ from voicepilot.config import Settings
 from voicepilot.db import init_db, make_engine, make_sessionmaker
 from voicepilot.forms import SAMPLE_FORM_PATH, FormDefinition, load_form
 from voicepilot.llm import FakeLLM, LLMClient, LLMError, LLMReply, ToolCall
+from voicepilot.models import Lead, OptOut
 from voicepilot.repo import Repo
 from voicepilot.tools import TOOL_SCHEMAS, ToolContext
 
@@ -352,6 +353,71 @@ async def test_drop_dangling_tool_calls_sanitizes_history(repo, settings_factory
     session.messages = list(regular)
     session.drop_dangling_tool_calls()
     assert session.messages == regular
+
+
+class _PoisoningRepo(Repo):
+    """Simulates a tool whose failed flush leaves the shared session needing rollback."""
+
+    async def upsert_lead(self, call_id: str, fields: dict[str, Any]) -> Lead:
+        self.session.add(OptOut(phone="+15550001111", reason="dup"))
+        self.session.add(OptOut(phone="+15550001111", reason="dup"))
+        await self.session.flush()
+        return await super().upsert_lead(call_id, fields)
+
+
+async def test_tool_db_failure_rolls_back_session_so_agent_keeps_working(
+    sessionmaker, settings_factory
+):
+    settings = settings_factory()
+    async with sessionmaker() as setup_session:
+        setup_repo = Repo(setup_session)
+        created = await setup_repo.create_call("inbound", CALLER_PHONE, "+15550100000")
+        call_id = created.id
+    # Load the call in its own short-lived session and let it detach, mirroring
+    # the relay (the WS handler's Call is not attached to the agent's session).
+    async with sessionmaker() as load_session:
+        call = await Repo(load_session).get_call(call_id)
+    assert call is not None
+
+    async with sessionmaker() as agent_db_session:
+        poisoned = _PoisoningRepo(agent_db_session)
+        ctx = ToolContext(
+            call_id=call.id,
+            repo=poisoned,
+            settings=settings,
+            caller_phone=call.from_number,
+        )
+        llm = FakeLLM(
+            [
+                LLMReply(
+                    None,
+                    [ToolCall("c1", "qualify_lead", {"full_name": "Ana", "phone": CALLER_PHONE})],
+                ),
+                LLMReply("Thanks, Ana. Someone will call you.", []),
+                LLMReply(
+                    None,
+                    [ToolCall("c2", "qualify_lead", {"full_name": "Ana", "phone": CALLER_PHONE})],
+                ),
+                LLMReply("Yes, I'm still here.", []),
+            ]
+        )
+        session = AgentSession(call, poisoned, llm, settings, ctx)
+
+        first = await session.respond("Hi")
+        assert first == "Thanks, Ana. Someone will call you."
+        assert len(llm.calls) == 2
+        # The failed tool's error was reported to the LLM as JSON, not raised.
+        tool_messages = [m for m in llm.calls[1]["messages"] if m["role"] == "tool"]
+        assert len(tool_messages) == 1
+        tool_result = json.loads(tool_messages[0]["content"])
+        assert tool_result["ok"] is False
+        assert "tool failed" in tool_result["error"]
+
+        calls_before_second_turn = len(llm.calls)
+        second = await session.respond("still there?")
+        assert second == "Yes, I'm still here."
+        assert len(llm.calls) - calls_before_second_turn >= 2
+        assert await poisoned.get_lead(call_id) is None
 
 
 async def test_system_prompt_without_form_and_with_collected_lead(repo, settings_factory):

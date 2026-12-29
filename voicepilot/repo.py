@@ -1,9 +1,11 @@
 """Repository layer: persistence operations over an async SQLAlchemy session."""
 
+import json
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import select, update
+from sqlalchemy import String, null, select, update
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +19,7 @@ from voicepilot.models import (
     Turn,
     WebhookDelivery,
 )
+from voicepilot.phone import normalize_phone
 from voicepilot.timeutil import utcnow
 
 # Tool argument keys accepted by ``upsert_lead`` mapped to Lead columns.
@@ -52,11 +55,20 @@ DELIVERY_UPDATABLE = frozenset(
 FINALIZATION_PENDING: dict[str, Any] = {"_pending": True}
 
 
+def _phone_key(phone: str) -> str:
+    """Canonical E.164 form, falling back to the raw stripped string when invalid."""
+    return normalize_phone(phone) or phone.strip()
+
+
 class Repo:
     """Async data access object; every mutating method commits before returning."""
 
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
+
+    async def rollback(self) -> None:
+        """Roll back the session so it is usable again after a failed flush/commit."""
+        await self.session.rollback()
 
     # --- calls ------------------------------------------------------------
 
@@ -138,6 +150,24 @@ class Repo:
         await self.session.commit()
         return result.rowcount == 1
 
+    async def release_finalization(self, call_id: str) -> None:
+        """Clear the pending marker iff this finalizer still owns the claim.
+
+        ``UPDATE calls SET outcome_json = NULL WHERE id = :id AND outcome_json =
+        :marker``: an outcome already stored is never touched. The JSON marker
+        is compared through its serialized text so the conditional UPDATE works
+        on SQLite and PostgreSQL alike (PostgreSQL's ``json`` type has no ``=``).
+        """
+        marker = json.dumps(FINALIZATION_PENDING)
+        await self.session.execute(
+            update(Call)
+            .where(Call.id == call_id, sql_cast(Call.outcome_json, String) == marker)
+            # SQL NULL, not JSON ``null`` (JSON columns persist None as JSON by default).
+            .values(outcome_json=null())
+            .execution_options(synchronize_session=False)
+        )
+        await self.session.commit()
+
     async def set_outcome(self, call_id: str, summary: str, outcome: dict[str, Any]) -> Call | None:
         call = await self.get_call(call_id)
         if call is None:
@@ -201,6 +231,9 @@ class Repo:
             attr = LEAD_FIELD_MAP.get(key)
             if attr is None or value is None:
                 continue
+            if attr == "phone" and isinstance(value, str):
+                # Normalize valid numbers to E.164; keep invalid input untouched.
+                value = normalize_phone(value) or value
             setattr(lead, attr, value)
         lead.updated_at = now
         await self.session.commit()
@@ -215,7 +248,7 @@ class Repo:
         """Return the most recently created lead with this phone number."""
         result = await self.session.execute(
             select(Lead)
-            .where(Lead.phone == phone)
+            .where(Lead.phone == _phone_key(phone))
             .order_by(Lead.created_at.desc(), Lead.id.desc())
             .limit(1)
         )
@@ -354,16 +387,19 @@ class Repo:
     # --- opt-outs ---------------------------------------------------------
 
     async def is_opted_out(self, phone: str) -> bool:
-        result = await self.session.execute(select(OptOut.id).where(OptOut.phone == phone).limit(1))
+        result = await self.session.execute(
+            select(OptOut.id).where(OptOut.phone == _phone_key(phone)).limit(1)
+        )
         return result.scalar_one_or_none() is not None
 
     async def add_opt_out(self, phone: str, reason: str = "") -> OptOut:
         """Record an opt-out; repeated calls return the existing row."""
-        result = await self.session.execute(select(OptOut).where(OptOut.phone == phone))
+        key = _phone_key(phone)
+        result = await self.session.execute(select(OptOut).where(OptOut.phone == key))
         existing = result.scalar_one_or_none()
         if existing is not None:
             return existing
-        opt_out = OptOut(phone=phone, reason=reason, created_at=utcnow())
+        opt_out = OptOut(phone=key, reason=reason, created_at=utcnow())
         self.session.add(opt_out)
         await self.session.commit()
         await self.session.refresh(opt_out)

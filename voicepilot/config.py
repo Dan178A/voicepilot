@@ -49,11 +49,12 @@ class Settings(BaseSettings):
     @property
     def ws_base_url(self) -> str:
         """Public base URL with the HTTP scheme swapped for WebSocket."""
-        if self.public_base_url.startswith("https://"):
-            return "wss://" + self.public_base_url[len("https://") :]
-        if self.public_base_url.startswith("http://"):
-            return "ws://" + self.public_base_url[len("http://") :]
-        return self.public_base_url
+        base = self.public_base_url.rstrip("/")
+        if base.startswith("https://"):
+            return "wss://" + base[len("https://") :]
+        if base.startswith("http://"):
+            return "ws://" + base[len("http://") :]
+        return base
 
 
 @lru_cache

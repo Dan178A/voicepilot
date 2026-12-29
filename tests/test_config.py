@@ -34,3 +34,17 @@ def test_database_url_from_environment_is_normalized(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgres://u:p@render-host:5432/voicepilot")
     settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
     assert settings.database_url == "postgresql+asyncpg://u:p@render-host:5432/voicepilot"
+
+
+@pytest.mark.parametrize(
+    ("public_base_url", "expected"),
+    [
+        ("https://x", "wss://x"),
+        ("https://x/", "wss://x"),
+        ("http://localhost:8000", "ws://localhost:8000"),
+        ("http://localhost:8000/", "ws://localhost:8000"),
+        ("https://voicepilot.example/", "wss://voicepilot.example"),
+    ],
+)
+def test_ws_base_url_swaps_scheme_and_strips_trailing_slash(public_base_url, expected):
+    assert _settings(public_base_url=public_base_url).ws_base_url == expected
