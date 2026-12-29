@@ -1,0 +1,24 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: voicepilot
+      POSTGRES_PASSWORD: voicepilot
+      POSTGRES_DB: voicepilot
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U voicepilot -d voicepilot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+asyncpg://voicepilot:voicepilot@db:5432/voicepilot
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy

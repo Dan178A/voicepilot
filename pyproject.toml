@@ -1,0 +1,31 @@
+[project]
+name = "voicepilot"
+version = "0.1.0"
+description = "Production-ready voice AI agent on Twilio ConversationRelay"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi", "uvicorn[standard]", "sqlalchemy[asyncio]>=2.0", "aiosqlite", "asyncpg",
+  "pydantic>=2", "pydantic-settings", "httpx", "twilio", "pypdf", "jinja2",
+  "python-multipart", "tzdata",
+]
+
+[dependency-groups]
+dev = ["pytest", "pytest-asyncio", "ruff", "pyright"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+# ruff format tambien formatea bloques ```python dentro de Markdown; los docs no son codigo.
+extend-exclude = ["docs", "*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pyright]
+pythonVersion = "3.11"
+typeCheckingMode = "basic"
+exclude = ["**/node_modules", ".venv"]
